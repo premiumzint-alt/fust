@@ -1,0 +1,13 @@
+fn main() {
+    let mut s = String::from("Hello");
+    s.push_str(", Fust Stdlib!");
+    println("String:", s, "len:", s.len(), "eq:", s.eq("Hello, Fust Stdlib!"));
+
+    let path = "/tmp/fust_fs_test.txt";
+    let ok = fs_write(path, s.as_str());
+    let read_back = fs_read(path);
+    println("fs_write:", ok, "fs_read:", read_back, "match:", read_back.eq(s.as_str()));
+
+    s.free();
+    read_back.free();
+}

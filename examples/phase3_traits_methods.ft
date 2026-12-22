@@ -1,0 +1,26 @@
+trait Summarizable {
+    fn score(self) -> i64;
+}
+
+copy struct Player {
+    hp: i64,
+    xp: i64,
+}
+
+impl Player {
+    fn heal(inout self, amount: i64) {
+        self.hp = self.hp + amount;
+    }
+}
+
+impl Summarizable for Player {
+    fn score(self) -> i64 {
+        self.hp * 2 + self.xp
+    }
+}
+
+fn main() {
+    let mut p = Player { hp: 50, xp: 120 };
+    p.heal(30);
+    println("Player HP:", p.hp, "Score:", p.score());
+}

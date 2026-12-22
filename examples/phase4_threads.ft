@@ -1,0 +1,23 @@
+fn worker_a() {
+    let mut sum = 0;
+    for i in 0..1000 {
+        sum = sum + i;
+    }
+    println("Worker A done, sum =", sum);
+}
+
+fn worker_b() {
+    let mut prod = 1;
+    for i in 1..10 {
+        prod = prod * i;
+    }
+    println("Worker B done, 9! =", prod);
+}
+
+fn main() {
+    let t1 = thread_spawn(worker_a);
+    let t2 = thread_spawn(worker_b);
+    t1.join();
+    t2.join();
+    println("All threads joined!");
+}

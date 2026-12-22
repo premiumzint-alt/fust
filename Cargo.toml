@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fust-diagnostics",
+    "crates/fust-lexer",
+    "crates/fust-ast",
+    "crates/fust-parser",
+    "crates/fust-typeck",
+    "crates/fust-codegen-c",
+    "crates/fust-codegen-llvm",
+    "crates/fust-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"

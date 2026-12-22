@@ -1,0 +1,9 @@
+[package]
+name = "fust-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fust-diagnostics = { path = "../fust-diagnostics" }
+fust-lexer = { path = "../fust-lexer" }
+fust-ast = { path = "../fust-ast" }

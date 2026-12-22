@@ -1,0 +1,24 @@
+extern "C" fn usleep(usec: u32) -> i32;
+
+fn http_server() {
+    let mut listener = TcpListener::bind("127.0.0.1", 18090);
+    let mut client = listener.accept();
+    let req = client.read_str();
+    println("HTTP Server got request len:", req.len());
+
+    let mut resp = String::from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    resp.push_str("{\"language\":\"Fust\",\"version\":\"0.7.0\",\"status\":\"ready\"}");
+    client.write_str(resp.as_str());
+}
+
+fn main() {
+    let srv = thread_spawn(http_server);
+    usleep(30_000);
+
+    let mut conn = TcpStream::connect("127.0.0.1", 18090);
+    conn.write_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:18090\r\n\r\n");
+    let body = conn.read_str();
+    println("HTTP Client received:\n", body);
+
+    srv.join();
+}

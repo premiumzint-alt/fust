@@ -1,0 +1,17 @@
+[package]
+name = "fust-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fust"
+path = "src/main.rs"
+
+[dependencies]
+fust-diagnostics = { path = "../fust-diagnostics" }
+fust-lexer = { path = "../fust-lexer" }
+fust-ast = { path = "../fust-ast" }
+fust-parser = { path = "../fust-parser" }
+fust-typeck = { path = "../fust-typeck" }
+fust-codegen-c = { path = "../fust-codegen-c" }
+fust-codegen-llvm = { path = "../fust-codegen-llvm" }

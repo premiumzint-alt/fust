@@ -1,0 +1,13 @@
+// Guaranteed Tail-Call Optimization with `become`
+// Runs 10,000,000 recursive steps in O(1) stack space!
+fn sum_tail(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
+        return acc;
+    }
+    become sum_tail(n - 1, acc + n);
+}
+
+fn main() {
+    let total = sum_tail(10_000_000, 0);
+    println("Tail-call sum(1..=10M):", total);
+}

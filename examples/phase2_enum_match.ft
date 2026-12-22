@@ -1,0 +1,23 @@
+enum Shape {
+    Circle(f64),
+    Rect(f64, f64),
+    Point,
+}
+
+fn area_approx(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.14159 * r * r,
+        Shape::Rect(w, h) => w * h,
+        Shape::Point => 0.0,
+    }
+}
+
+fn main() {
+    let c = Shape::Circle(10.0);
+    let r = Shape::Rect(4.0, 5.0);
+    let p = Shape::Point;
+
+    println("Circle area:", area_approx(c));
+    println("Rect area:", area_approx(r));
+    println("Point area:", area_approx(p));
+}

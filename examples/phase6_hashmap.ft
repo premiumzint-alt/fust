@@ -1,0 +1,16 @@
+fn main() {
+    let mut scores: HashMap<str, i64> = HashMap::new();
+    scores.insert("alice", 100);
+    scores.insert("bob", 250);
+    scores.insert("carol", 420);
+
+    println("len:", scores.len(), "has bob:", scores.contains("bob"));
+    println("alice:", scores.get_or("alice", -1), "dave:", scores.get_or("dave", -1));
+
+    // Trigger rehash with > 16 integer keys (auto-dropped at scope exit!)
+    let mut nums: HashMap<i64, i64> = HashMap::new();
+    for i in 0..32 {
+        nums.insert(i, i * i);
+    }
+    println("nums len:", nums.len(), "nums[12]:", nums.get_or(12, -1));
+}

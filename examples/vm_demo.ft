@@ -1,0 +1,83 @@
+// A real Stack-based Bytecode VM in Fust!
+// Uses:
+// - `enum` + exhaustive `match` for bytecode instructions
+// - `[i64; 64]` stack & `[Instr; 16]` program
+// - `become` (Guaranteed Tail-Call Optimization) for the VM dispatch loop
+
+copy enum Instr {
+    Push(i64),
+    Add,
+    Sub,
+    Mul,
+    Halt,
+}
+
+struct VmState {
+    pc: i64,
+    sp: i64,
+    stack: [i64; 64],
+}
+
+fn vm_dispatch(prog: [Instr; 8], inout state: VmState) -> i64 {
+    if state.pc < 0 || state.pc >= 8 {
+        return state.stack[0];
+    }
+    let op = prog[state.pc];
+    state.pc = state.pc + 1;
+
+    match op {
+        Instr::Push(v) => {
+            state.stack[state.sp] = v;
+            state.sp = state.sp + 1;
+            become vm_dispatch(prog, state);
+        }
+        Instr::Add => {
+            let b = state.stack[state.sp - 1];
+            let a = state.stack[state.sp - 2];
+            state.sp = state.sp - 1;
+            state.stack[state.sp - 1] = a + b;
+            become vm_dispatch(prog, state);
+        }
+        Instr::Sub => {
+            let b = state.stack[state.sp - 1];
+            let a = state.stack[state.sp - 2];
+            state.sp = state.sp - 1;
+            state.stack[state.sp - 1] = a - b;
+            become vm_dispatch(prog, state);
+        }
+        Instr::Mul => {
+            let b = state.stack[state.sp - 1];
+            let a = state.stack[state.sp - 2];
+            state.sp = state.sp - 1;
+            state.stack[state.sp - 1] = a * b;
+            become vm_dispatch(prog, state);
+        }
+        Instr::Halt => {
+            return state.stack[state.sp - 1];
+        }
+    }
+    0
+}
+
+fn main() {
+    // Computes: (10 + 25) * 4 - 12 = 128
+    let prog: [Instr; 8] = [
+        Instr::Push(10),
+        Instr::Push(25),
+        Instr::Add,
+        Instr::Push(4),
+        Instr::Mul,
+        Instr::Push(12),
+        Instr::Sub,
+        Instr::Halt,
+    ];
+
+    let mut state = VmState {
+        pc: 0,
+        sp: 0,
+        stack: [0; 64],
+    };
+
+    let result = vm_dispatch(prog, state);
+    println("Fust Bytecode VM result:", result);
+}

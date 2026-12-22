@@ -1,0 +1,46 @@
+// Tests Automatic Scope Drop (RAII) — zero `.free()` calls needed, zero leaks!
+
+fn make_greeting(name: str) -> String {
+    let mut s = String::from("Hello, ");
+    s.push_str(name);
+    let temp = String::from("unused temporary string");
+    s
+}
+
+fn consume_vec(v: Vec<i64>) -> i64 {
+    let mut sum = 0;
+    for i in 0..v.len() {
+        sum = sum + v[i];
+    }
+    sum
+}
+
+fn main() {
+    // 1. Return moved String + auto-drop temp
+    let g = make_greeting("Fust RAII");
+    println("Greeting:", g);
+
+    // 2. Move Vec into function (auto-dropped inside consume_vec, no double-free in main)
+    let mut v: Vec<i64> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let total = consume_vec(v);
+    println("Consumed vec sum:", total);
+
+    // 3. Loop allocation + break drop (1,000 iterations, zero manual free!)
+    for i in 0..1000 {
+        let mut loop_s = String::from("iteration");
+        loop_s.push_str(" data");
+        if i == 999 {
+            let break_s = String::from("dropped on break");
+            break;
+        }
+    }
+
+    // 4. Manual .free() remains 100% safe (no double-free)
+    let mut m = String::from("manual");
+    m.free();
+
+    println("RAII test complete!");
+}

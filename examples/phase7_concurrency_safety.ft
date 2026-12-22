@@ -1,0 +1,31 @@
+fn mutex_worker(m: Mutex<i64>) {
+    for i in 0..10_000 {
+        m.add(1);
+    }
+}
+
+fn chan_producer(ch: Channel<i64>) {
+    for i in 0..10 {
+        ch.send(i * 10);
+    }
+}
+
+fn main() {
+    // 1. Mutex<i64>: 2 threads x 10,000 atomic-locked increments = 20,000
+    let counter: Mutex<i64> = Mutex::new(0);
+    let t1 = thread_spawn(mutex_worker, counter.share());
+    let t2 = thread_spawn(mutex_worker, counter.share());
+    t1.join();
+    t2.join();
+    println("Mutex counter (expected 20000):", counter.get());
+
+    // 2. Channel<i64>: thread-safe MPSC queue
+    let ch: Channel<i64> = Channel::new();
+    let prod = thread_spawn(chan_producer, ch.share());
+    let mut sum = 0;
+    for i in 0..10 {
+        sum = sum + ch.recv();
+    }
+    prod.join();
+    println("Channel sum (expected 450):", sum);
+}

@@ -1,0 +1,14 @@
+extern "C" fn sqrt(x: f64) -> f64;
+
+copy struct Point2D {
+    x: f64,
+    y: f64,
+}
+
+impl Point2D {
+    fn distance(self, other: Point2D) -> f64 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        sqrt(dx * dx + dy * dy)
+    }
+}

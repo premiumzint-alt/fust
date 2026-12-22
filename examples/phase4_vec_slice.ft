@@ -1,0 +1,20 @@
+fn sum_slice(s: Slice<i64>) -> i64 {
+    let mut total = 0;
+    for i in 0..s.len() {
+        total = total + s[i];
+    }
+    total
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    for i in 1..6 {
+        v.push(i * 10);
+    }
+    let sl = v.as_slice();
+    println("Vec len:", v.len(), "Slice sum:", sum_slice(sl));
+
+    let popped = v.pop();
+    println("Popped:", popped, "New len:", v.len(), "v[0]:", v[0]);
+    v.free();
+}

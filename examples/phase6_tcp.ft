@@ -1,0 +1,21 @@
+extern "C" fn usleep(usec: u32) -> i32;
+
+fn tcp_server() {
+    let mut listener = TcpListener::bind("127.0.0.1", 18089);
+    let mut client = listener.accept();
+    let req = client.read_str();
+    println("Server received:", req);
+    client.write_str("PONG from Fust");
+}
+
+fn main() {
+    let srv = thread_spawn(tcp_server);
+    usleep(30000);
+
+    let mut conn = TcpStream::connect("127.0.0.1", 18089);
+    conn.write_str("PING from Fust");
+    let resp = conn.read_str();
+    println("Client received:", resp);
+
+    srv.join();
+}

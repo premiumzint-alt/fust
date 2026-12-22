@@ -1,0 +1,32 @@
+copy enum Option<T> {
+    Some(T),
+    None,
+}
+
+struct Box<T> {
+    value: T,
+}
+
+fn unwrap_or<T>(opt: Option<T>, fallback: T) -> T {
+    match opt {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}
+
+fn make_box<T>(v: T) -> Box<T> {
+    Box { value: v }
+}
+
+fn main() {
+    let a: Option<i64> = Option::Some(42);
+    let b: Option<i64> = Option::None;
+    let c: Option<str> = Option::Some("Fust Generics!");
+
+    println("unwrap a:", unwrap_or(a, 0));
+    println("unwrap b:", unwrap_or(b, 99));
+    println("unwrap c:", unwrap_or(c, "empty"));
+
+    let bx = make_box(123);
+    println("box value:", bx.value);
+}

@@ -1,0 +1,7 @@
+[package]
+name = "fust-ast"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fust-diagnostics = { path = "../fust-diagnostics" }

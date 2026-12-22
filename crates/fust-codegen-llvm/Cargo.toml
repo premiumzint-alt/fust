@@ -1,0 +1,9 @@
+[package]
+name = "fust-codegen-llvm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fust-diagnostics = { path = "../fust-diagnostics" }
+fust-ast = { path = "../fust-ast" }
+fust-typeck = { path = "../fust-typeck" }
