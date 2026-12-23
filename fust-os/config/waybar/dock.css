@@ -1,0 +1,42 @@
+* {
+  font-family: "Inter", "Noto Sans Thai", sans-serif;
+  font-size: 12px;
+  border: none;
+}
+
+window#waybar {
+  background: transparent;
+}
+
+box.modules-center {
+  background: rgba(24, 40, 41, 0.88);
+  border: 1px solid #2C4444;
+  border-radius: 16px;
+  padding: 4px 10px;
+}
+
+#custom-start, #custom-search, #custom-files, #custom-terminal, #custom-browser, #custom-calc, #custom-editor, #custom-settings, #custom-installer {
+  padding: 6px 12px;
+  margin: 2px 3px;
+  border-radius: 11px;
+  background: rgba(14, 23, 24, 0.85);
+  border: 1px solid #2C4444;
+  color: #FFFFFF;
+  font-weight: 500;
+}
+
+#custom-start {
+  background: #4DB6AC;
+  color: #0E1718;
+  font-weight: 700;
+}
+
+#custom-settings {
+  color: #4DB6AC;
+  border-color: #4DB6AC;
+}
+
+#custom-start:hover, #custom-search:hover, #custom-files:hover, #custom-terminal:hover, #custom-browser:hover, #custom-calc:hover, #custom-editor:hover, #custom-settings:hover, #custom-installer:hover {
+  background: #2C4444;
+  border-color: #4DB6AC;
+}

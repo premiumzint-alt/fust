@@ -132,9 +132,13 @@ fn show_datetime(tz: str) {
 fn main() {
     let nargs = arg_count();
     if nargs < 2 {
-        println("Fust System Settings (Linux Backend CLI)");
-        println("Usage: fust-settings <overview|apps|personalization|display|network|sound|bluetooth|power|keyboard|language|datetime> [arg]");
-        show_overview();
+        if access("/usr/local/bin/fust-control-center", 1) == 0 {
+            system("/usr/local/bin/fust-control-center");
+        } else {
+            println("Fust System Settings (Linux Backend CLI)");
+            println("Usage: fust-settings <overview|apps|personalization|display|network|sound|bluetooth|power|keyboard|language|datetime> [arg]");
+            show_overview();
+        }
     } else {
         let mod_name = arg_get(1);
         let mut has_arg2 = false;

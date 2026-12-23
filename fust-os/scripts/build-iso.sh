@@ -66,7 +66,7 @@ APT_EOF
     linux-image-amd64 live-boot systemd-sysv dbus sudo locales \
     firmware-linux-free firmware-iwlwifi firmware-realtek \
     network-manager pipewire pipewire-pulse wireplumber bluez upower power-profiles-daemon \
-    xdg-utils libnotify-bin policykit-1 yad \
+    xdg-utils libnotify-bin policykit-1 yad python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 wlr-randr \
     calamares calamares-settings-debian grub-pc-bin grub-efi-amd64-bin dosfstools \
     sway waybar mako-notifier wofi swaylock fonts-noto-core fonts-noto-cjk \
     alacritty bash-completion chromium thunar mousepad vlc \
@@ -77,8 +77,15 @@ APT_EOF
   apt-get clean
 "
 
-echo "[5/6] Installing Fust DE binaries, Dark Teal Wayland configs, Calamares & autologin..."
+echo "[5/6] Installing Fust DE binaries, Dark Teal Wayland configs, UI apps, Calamares & autologin..."
 cp "$BUILD_DIR/fust-bin/"* "$CHROOT_DIR/usr/local/bin/"
+cp "$OS_DIR/ui/fust-desktop-icons.py" "$CHROOT_DIR/usr/local/bin/fust-desktop-icons"
+cp "$OS_DIR/ui/fust-control-center.py" "$CHROOT_DIR/usr/local/bin/fust-control-center"
+cp "$OS_DIR/ui/fust-oobe-ui.py" "$CHROOT_DIR/usr/local/bin/fust-oobe-ui"
+chmod +x "$CHROOT_DIR/usr/local/bin/fust-"*
+
+mkdir -p "$CHROOT_DIR/usr/share/fust-os"
+cp "$OS_DIR/assets/wallpaper.png" "$CHROOT_DIR/usr/share/fust-os/wallpaper.png"
 echo "fust-os" > "$CHROOT_DIR/etc/hostname"
 
 # Install Dark Teal Wayland & GTK configs to /etc/skel and /home/fust
@@ -86,6 +93,8 @@ mkdir -p "$CHROOT_DIR/etc/skel/.config"/{sway,waybar,wofi,alacritty,gtk-3.0}
 cp "$OS_DIR/config/sway/config" "$CHROOT_DIR/etc/skel/.config/sway/config"
 cp "$OS_DIR/config/waybar/config" "$CHROOT_DIR/etc/skel/.config/waybar/config"
 cp "$OS_DIR/config/waybar/style.css" "$CHROOT_DIR/etc/skel/.config/waybar/style.css"
+cp "$OS_DIR/config/waybar/dock.jsonc" "$CHROOT_DIR/etc/skel/.config/waybar/dock.jsonc"
+cp "$OS_DIR/config/waybar/dock.css" "$CHROOT_DIR/etc/skel/.config/waybar/dock.css"
 cp "$OS_DIR/config/wofi/style.css" "$CHROOT_DIR/etc/skel/.config/wofi/style.css"
 cp "$OS_DIR/config/alacritty/alacritty.toml" "$CHROOT_DIR/etc/skel/.config/alacritty/alacritty.toml"
 cp "$OS_DIR/config/gtk-3.0/settings.ini" "$CHROOT_DIR/etc/skel/.config/gtk-3.0/settings.ini"

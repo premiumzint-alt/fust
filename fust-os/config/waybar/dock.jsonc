@@ -1,0 +1,63 @@
+{
+  "layer": "top",
+  "position": "bottom",
+  "margin-bottom": 8,
+  "height": 46,
+  "spacing": 8,
+  "modules-center": [
+    "custom/start",
+    "custom/search",
+    "custom/files",
+    "custom/terminal",
+    "custom/browser",
+    "custom/calc",
+    "custom/editor",
+    "custom/settings",
+    "custom/installer"
+  ],
+  "custom/start": {
+    "format": "Fust",
+    "on-click": "wofi --show drun --prompt 'Search apps...'",
+    "tooltip-format": "Fust App Launcher"
+  },
+  "custom/search": {
+    "format": "Search",
+    "on-click": "wofi --show drun --prompt 'Search Everything...'",
+    "tooltip-format": "Search Apps (Super+Space)"
+  },
+  "custom/files": {
+    "format": "Files",
+    "on-click": "/usr/local/bin/fust-launch files",
+    "tooltip-format": "File Manager (Thunar)"
+  },
+  "custom/terminal": {
+    "format": "Terminal",
+    "on-click": "/usr/local/bin/fust-launch terminal",
+    "tooltip-format": "Terminal (Alacritty / Bash)"
+  },
+  "custom/browser": {
+    "format": "Browser",
+    "on-click": "/usr/local/bin/fust-launch browser",
+    "tooltip-format": "Web Browser"
+  },
+  "custom/calc": {
+    "format": "Calc",
+    "on-click": "/usr/local/bin/fust-launch calculator",
+    "tooltip-format": "Calculator"
+  },
+  "custom/editor": {
+    "format": "Editor",
+    "on-click": "/usr/local/bin/fust-launch editor",
+    "tooltip-format": "Text Editor (Mousepad)"
+  },
+  "custom/settings": {
+    "format": "Settings",
+    "on-click": "/usr/local/bin/fust-settings",
+    "tooltip-format": "Fust Control Center"
+  },
+  "custom/installer": {
+    "format": "Install",
+    "on-click": "sudo calamares",
+    "tooltip-format": "Install Fust OS to Disk"
+  }
+}

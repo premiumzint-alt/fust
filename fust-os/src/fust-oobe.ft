@@ -12,8 +12,10 @@ fn main() {
         println("   Welcome to Fust Linux OS — First-Boot OOBE     ");
         println("==================================================");
 
-        // If running inside Wayland/X11 and yad is installed, show graphical OOBE wizard
-        if access("/usr/bin/yad", 1) == 0 {
+        // Launch GTK3 Dark Teal OOBE Wizard if available
+        if access("/usr/local/bin/fust-oobe-ui", 1) == 0 {
+            system("/usr/local/bin/fust-oobe-ui");
+        } else if access("/usr/bin/yad", 1) == 0 {
             system("yad --title='Fust OS — First-Boot Setup' --width=460 --form --text='ยินดีต้อนรับสู่ Fust Linux OS\\nตั้งค่าภาษา เขตเวลา และบัญชีผู้ใช้เริ่มต้น' --field='Language / Region:CB' 'Thai (th_TH.UTF-8 · ICT +7)!English (en_US.UTF-8)' --field='Keyboard:CB' 'Thai + English (Alt+Shift)!US English' --button='Continue & Apply:0' >/tmp/fust-oobe.ans 2>/dev/null || true");
         }
 
