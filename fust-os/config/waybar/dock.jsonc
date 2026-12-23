@@ -1,12 +1,11 @@
 {
   "layer": "top",
   "position": "bottom",
-  "margin-bottom": 8,
-  "height": 46,
-  "spacing": 8,
+  "margin-bottom": 6,
+  "height": 40,
+  "spacing": 4,
   "modules-center": [
     "custom/start",
-    "custom/search",
     "custom/files",
     "custom/terminal",
     "custom/browser",
@@ -18,12 +17,7 @@
   "custom/start": {
     "format": "Fust",
     "on-click": "wofi --show drun --prompt 'Search apps...'",
-    "tooltip-format": "Fust App Launcher"
-  },
-  "custom/search": {
-    "format": "Search",
-    "on-click": "wofi --show drun --prompt 'Search Everything...'",
-    "tooltip-format": "Search Apps (Super+Space)"
+    "tooltip-format": "Fust App Launcher (Super+Space)"
   },
   "custom/files": {
     "format": "Files",
