@@ -5,3 +5,4 @@ target/
 *.o
 *.out
 /tmp/
+fust-os/build/

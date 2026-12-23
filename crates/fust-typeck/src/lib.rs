@@ -1535,6 +1535,15 @@ impl TypeChecker {
                             }
                             return Type::Bool;
                         }
+                        "starts_with" if args.len() == 1 => {
+                            self.check_expr(&args[0], Some(&Type::Str));
+                            return Type::Bool;
+                        }
+                        "slice" if args.len() == 2 => {
+                            self.check_expr(&args[0], Some(&Type::I64));
+                            self.check_expr(&args[1], Some(&Type::I64));
+                            return Type::FustString;
+                        }
                         "free" if args.is_empty() => {
                             if let ExprKind::Ident(rname) = &receiver.kind {
                                 self.mark_moved(rname);
@@ -1833,6 +1842,152 @@ impl TypeChecker {
                         self.check_expr(&args[0], Some(&Type::Str));
                     }
                     return Type::FustString;
+                }
+                if callee == "fs_list_dir" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`fs_list_dir` expects 1 argument (path), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::FustString;
+                }
+                if callee == "read_line" {
+                    if !args.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            format!("`read_line` expects 0 arguments, found {}", args.len()),
+                            expr.span,
+                        ));
+                    }
+                    return Type::FustString;
+                }
+                if callee == "arg_count" {
+                    if !args.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            format!("`arg_count` expects 0 arguments, found {}", args.len()),
+                            expr.span,
+                        ));
+                    }
+                    return Type::I32;
+                }
+                if callee == "arg_get" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`arg_get` expects 1 argument (index), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::I32));
+                    }
+                    return Type::FustString;
+                }
+                if callee == "exec_line" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`exec_line` expects 1 argument (command line), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::I32;
+                }
+                if callee == "fb_init"
+                    || callee == "fb_width"
+                    || callee == "fb_height"
+                    || callee == "fb_poll_key"
+                    || callee == "fb_mouse_x"
+                    || callee == "fb_mouse_y"
+                    || callee == "fb_mouse_btn"
+                {
+                    if !args.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            format!("`{callee}` expects 0 arguments, found {}", args.len()),
+                            expr.span,
+                        ));
+                    }
+                    return Type::I32;
+                }
+                if callee == "fb_present" {
+                    if !args.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            format!("`fb_present` expects 0 arguments, found {}", args.len()),
+                            expr.span,
+                        ));
+                    }
+                    return Type::Unit;
+                }
+                if callee == "fb_clear" || callee == "fb_sleep_ms" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`{callee}` expects 1 argument, found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::I32));
+                    }
+                    return Type::Unit;
+                }
+                if callee == "sys_cpu_pct" || callee == "sys_mem_pct" {
+                    return Type::I32;
+                }
+                if callee == "sys_uptime_str" || callee == "sys_getcwd" {
+                    return Type::FustString;
+                }
+                if callee == "sys_spawn_pipe" {
+                    if args.len() == 1 {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::FustString;
+                }
+                if callee == "sys_atoi" || callee == "sys_unlink" {
+                    if args.len() == 1 {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::I32;
+                }
+                if callee == "sys_kill" {
+                    if args.len() == 2 {
+                        self.check_expr(&args[0], Some(&Type::I32));
+                        self.check_expr(&args[1], Some(&Type::I32));
+                    }
+                    return Type::I32;
+                }
+                if callee == "sys_rename" {
+                    if args.len() == 2 {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                        self.check_expr(&args[1], Some(&Type::Str));
+                    }
+                    return Type::I32;
+                }
+                if callee == "fb_rect" {
+                    if args.len() != 5 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`fb_rect` expects 5 arguments (x, y, w, h, rgb), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        for a in args {
+                            self.check_expr(a, Some(&Type::I32));
+                        }
+                    }
+                    return Type::Unit;
+                }
+                if callee == "fb_text" {
+                    if args.len() != 4 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`fb_text` expects 4 arguments (x, y, s, rgb), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::I32));
+                        self.check_expr(&args[1], Some(&Type::I32));
+                        self.check_expr(&args[2], Some(&Type::Str));
+                        self.check_expr(&args[3], Some(&Type::I32));
+                    }
+                    return Type::Unit;
                 }
                 if callee == "thread_spawn" {
                     if args.is_empty() || args.len() > 2 {

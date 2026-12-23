@@ -267,7 +267,14 @@ impl<'a> Codegen<'a> {
              #include <netinet/in.h>\n\
              #include <arpa/inet.h>\n\
              #include <unistd.h>\n\
-             #include <inttypes.h>\n\n\
+             #include <inttypes.h>\n\
+             #include <dirent.h>\n\
+             #include <fcntl.h>\n\
+             #include <sys/ioctl.h>\n\
+             #include <sys/mman.h>\n\
+             #include <linux/fb.h>\n\
+             #include <termios.h>\n\
+             #include <errno.h>\n\n\
              #if defined(__clang__) && defined(__has_attribute)\n\
              #  if __has_attribute(musttail)\n\
              #    define FUST_MUSTTAIL __attribute__((musttail))\n\
@@ -342,6 +349,20 @@ impl<'a> Codegen<'a> {
                  s->len = 0;\n\
                  return _t;\n\
              }\n\n\
+             static inline bool fust_string_starts_with(FustString s, const char* prefix) {\n\
+                 size_t plen = strlen(prefix);\n\
+                 return (size_t)s.len >= plen && strncmp(s.data, prefix, plen) == 0;\n\
+             }\n\
+             static inline FustString fust_string_slice(FustString s, int64_t start, int64_t end) {\n\
+                 if (start < 0) start = 0;\n\
+                 if (end > s.len) end = s.len;\n\
+                 if (start >= end) return fust_string_new();\n\
+                 int64_t n = end - start;\n\
+                 char* buf = (char*)malloc((size_t)n + 1);\n\
+                 memcpy(buf, s.data + start, (size_t)n);\n\
+                 buf[n] = '\\0';\n\
+                 return (FustString){ buf, n, n + 1 };\n\
+             }\n\
              static inline bool fust_fs_write(const char* path, const char* content) {\n\
                  FILE* f = fopen(path, \"wb\");\n\
                  if (!f) return false;\n\
@@ -353,15 +374,451 @@ impl<'a> Codegen<'a> {
              static inline FustString fust_fs_read(const char* path) {\n\
                  FILE* f = fopen(path, \"rb\");\n\
                  if (!f) return fust_string_new();\n\
-                 fseek(f, 0, SEEK_END);\n\
-                 long sz = ftell(f);\n\
-                 fseek(f, 0, SEEK_SET);\n\
-                 if (sz <= 0) { fclose(f); return fust_string_new(); }\n\
-                 char* buf = (char*)malloc((size_t)sz + 1);\n\
-                 size_t r = fread(buf, 1, (size_t)sz, f);\n\
-                 buf[r] = '\\0';\n\
+                 size_t cap = 4096, len = 0;\n\
+                 char* buf = (char*)malloc(cap);\n\
+                 for (;;) {\n\
+                     if (len + 2048 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }\n\
+                     size_t r = fread(buf + len, 1, 2048, f);\n\
+                     len += r;\n\
+                     if (r < 2048) break;\n\
+                 }\n\
+                 buf[len] = '\\0';\n\
                  fclose(f);\n\
-                 return (FustString){ buf, (int64_t)r, (int64_t)r + 1 };\n\
+                 return (FustString){ buf, (int64_t)len, (int64_t)cap };\n\
+             }\n\
+             static inline FustString fust_fs_list_dir(const char* path) {\n\
+                 DIR* d = opendir(path && *path ? path : \".\");\n\
+                 if (!d) return fust_string_new();\n\
+                 FustString out = fust_string_new();\n\
+                 struct dirent* ent;\n\
+                 while ((ent = readdir(d)) != NULL) {\n\
+                     if (strcmp(ent->d_name, \".\") == 0 || strcmp(ent->d_name, \"..\") == 0) continue;\n\
+                     fust_string_push_str(&out, ent->d_name);\n\
+                     fust_string_push_str(&out, \"\\n\");\n\
+                 }\n\
+                 closedir(d);\n\
+                 return out;\n\
+             }\n\
+             static int _fust_argc = 0;\n\
+             static char** _fust_argv = NULL;\n\
+             static inline int32_t fust_arg_count(void) { return (int32_t)_fust_argc; }\n\
+             static inline FustString fust_arg_get(int32_t idx) {\n\
+                 if (idx < 0 || idx >= _fust_argc || !_fust_argv[idx]) return fust_string_new();\n\
+                 return fust_string_from(_fust_argv[idx]);\n\
+             }\n\
+             static inline FustString fust_read_line(void) {\n\
+                 char tmp[4096];\n\
+                 fflush(stdout);\n\
+                 if (!fgets(tmp, sizeof(tmp), stdin)) return fust_string_new();\n\
+                 size_t n = strlen(tmp);\n\
+                 while (n > 0 && (tmp[n - 1] == '\\n' || tmp[n - 1] == '\\r')) { tmp[--n] = '\\0'; }\n\
+                 return fust_string_from(tmp);\n\
+             }\n\
+             extern int waitpid(int pid, int* status, int options);\n\
+             static inline int32_t fust_exec_line(const char* line) {\n\
+                 if (!line || !*line) return 0;\n\
+                 char buf[4096];\n\
+                 strncpy(buf, line, sizeof(buf) - 1);\n\
+                 buf[sizeof(buf) - 1] = '\\0';\n\
+                 char* argv[64];\n\
+                 int argc = 0;\n\
+                 char* p = buf;\n\
+                 while (*p && argc < 63) {\n\
+                     while (*p == ' ' || *p == '\\t') p++;\n\
+                     if (!*p) break;\n\
+                     argv[argc++] = p;\n\
+                     while (*p && *p != ' ' && *p != '\\t') p++;\n\
+                     if (*p) { *p = '\\0'; p++; }\n\
+                 }\n\
+                 argv[argc] = NULL;\n\
+                 if (argc == 0) return 0;\n\
+                 int pid = fork();\n\
+                 if (pid == 0) {\n\
+                     execvp(argv[0], argv);\n\
+                     _exit(127);\n\
+                 }\n\
+                 if (pid < 0) return -1;\n\
+                 int st = 0;\n\
+                 waitpid(pid, &st, 0);\n\
+                 return (int32_t)((st >> 8) & 0xff);\n\
+             }\n\n\
+             static int _fust_fb_fd = -1;\n\
+             static uint8_t* _fust_fb_ptr = NULL;\n\
+             static size_t _fust_fb_map_len = 0;\n\
+             static uint32_t* _fust_fb_back = NULL;\n\
+             static int32_t _fust_fb_w = 0;\n\
+             static int32_t _fust_fb_h = 0;\n\
+             static int32_t _fust_fb_bpp = 32;\n\
+             static uint32_t _fust_fb_stride = 0;\n\
+             static int _fust_mouse_fd = -1;\n\
+             static int32_t _fust_mouse_x = 0;\n\
+             static int32_t _fust_mouse_y = 0;\n\
+             static int32_t _fust_mouse_btn = 0;\n\
+             static int _fust_stdin_raw = 0;\n\
+             static struct termios _fust_orig_termios;\n\
+             static void _fust_restore_stdin(void) {\n\
+                 if (_fust_stdin_raw == 1) {\n\
+                     tcsetattr(STDIN_FILENO, TCSANOW, &_fust_orig_termios);\n\
+                 }\n\
+             }\n\
+             static inline void _fust_init_stdin(void) {\n\
+                 if (_fust_stdin_raw) return;\n\
+                 if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &_fust_orig_termios) == 0) {\n\
+                     struct termios raw = _fust_orig_termios;\n\
+                     raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);\n\
+                     raw.c_cc[VMIN] = 0;\n\
+                     raw.c_cc[VTIME] = 0;\n\
+                     tcsetattr(STDIN_FILENO, TCSANOW, &raw);\n\
+                     atexit(_fust_restore_stdin);\n\
+                     _fust_stdin_raw = 1;\n\
+                 } else {\n\
+                     _fust_stdin_raw = 2;\n\
+                 }\n\
+                 int flags = fcntl(STDIN_FILENO, F_GETFL, 0);\n\
+                 if (flags >= 0) fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);\n\
+             }\n\
+             static inline int32_t fust_fb_init(void) {\n\
+                 int fd = open(\"/dev/fb0\", O_RDWR);\n\
+                 if (fd < 0) return -1;\n\
+                 struct fb_var_screeninfo vinfo;\n\
+                 if (ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) { close(fd); return -1; }\n\
+                 int32_t w = (int32_t)vinfo.xres;\n\
+                 int32_t h = (int32_t)vinfo.yres;\n\
+                 int32_t bpp = (int32_t)vinfo.bits_per_pixel;\n\
+                 if (w <= 0 || h <= 0 || bpp <= 0) { close(fd); return -1; }\n\
+                 struct fb_fix_screeninfo finfo;\n\
+                 uint32_t stride = (uint32_t)(w * ((bpp + 7) / 8));\n\
+                 if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 && finfo.line_length > 0) {\n\
+                     stride = finfo.line_length;\n\
+                 }\n\
+                 size_t map_len = (size_t)stride * (size_t)h;\n\
+                 void* mapped = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);\n\
+                 if (mapped == MAP_FAILED) { close(fd); return -1; }\n\
+                 uint32_t* back = (uint32_t*)calloc((size_t)w * (size_t)h, sizeof(uint32_t));\n\
+                 if (!back) { munmap(mapped, map_len); close(fd); return -1; }\n\
+                 _fust_fb_fd = fd;\n\
+                 _fust_fb_ptr = (uint8_t*)mapped;\n\
+                 _fust_fb_map_len = map_len;\n\
+                 _fust_fb_back = back;\n\
+                 _fust_fb_w = w;\n\
+                 _fust_fb_h = h;\n\
+                 _fust_fb_bpp = bpp;\n\
+                 _fust_fb_stride = stride;\n\
+                 _fust_mouse_x = w / 2;\n\
+                 _fust_mouse_y = h / 2;\n\
+                 _fust_mouse_btn = 0;\n\
+                 _fust_mouse_fd = open(\"/dev/input/mice\", O_RDONLY | O_NONBLOCK);\n\
+                 _fust_init_stdin();\n\
+                 return 0;\n\
+             }\n\
+             static inline int32_t fust_fb_width(void) { return _fust_fb_w; }\n\
+             static inline int32_t fust_fb_height(void) { return _fust_fb_h; }\n\
+             static inline void fust_fb_clear(int32_t rgb) {\n\
+                 if (!_fust_fb_back) return;\n\
+                 uint32_t c = (uint32_t)rgb;\n\
+                 size_t n = (size_t)_fust_fb_w * (size_t)_fust_fb_h;\n\
+                 for (size_t i = 0; i < n; ++i) _fust_fb_back[i] = c;\n\
+             }\n\
+             static inline void fust_fb_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t rgb) {\n\
+                 if (!_fust_fb_back || w <= 0 || h <= 0) return;\n\
+                 int32_t x0 = x < 0 ? 0 : x;\n\
+                 int32_t y0 = y < 0 ? 0 : y;\n\
+                 int32_t x1 = x + w; if (x1 > _fust_fb_w) x1 = _fust_fb_w;\n\
+                 int32_t y1 = y + h; if (y1 > _fust_fb_h) y1 = _fust_fb_h;\n\
+                 if (x0 >= x1 || y0 >= y1) return;\n\
+                 uint32_t c = (uint32_t)rgb;\n\
+                 for (int32_t py = y0; py < y1; ++py) {\n\
+                     uint32_t* row = _fust_fb_back + (size_t)py * (size_t)_fust_fb_w;\n\
+                     for (int32_t px = x0; px < x1; ++px) row[px] = c;\n\
+                 }\n\
+             }\n\
+             static const uint8_t _fust_font8x8[95][8] = {\n\
+                 {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n\
+                 {0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00},\n\
+                 {0x66,0x66,0x24,0x00,0x00,0x00,0x00,0x00},\n\
+                 {0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00},\n\
+                 {0x18,0x3E,0x60,0x3C,0x06,0x7C,0x18,0x00},\n\
+                 {0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00},\n\
+                 {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00},\n\
+                 {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00},\n\
+                 {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00},\n\
+                 {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00},\n\
+                 {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00},\n\
+                 {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00},\n\
+                 {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30},\n\
+                 {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00},\n\
+                 {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00},\n\
+                 {0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00},\n\
+                 {0x7C,0xC6,0xCE,0xD6,0xE6,0xC6,0x7C,0x00},\n\
+                 {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00},\n\
+                 {0x7C,0xC6,0x06,0x1C,0x30,0x60,0xFE,0x00},\n\
+                 {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00},\n\
+                 {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x0C,0x00},\n\
+                 {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00},\n\
+                 {0x3C,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00},\n\
+                 {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00},\n\
+                 {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00},\n\
+                 {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00},\n\
+                 {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00},\n\
+                 {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30},\n\
+                 {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00},\n\
+                 {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00},\n\
+                 {0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00},\n\
+                 {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00},\n\
+                 {0x7C,0xC6,0xDE,0xDE,0xDC,0xC0,0x7C,0x00},\n\
+                 {0x38,0x6C,0xC6,0xC6,0xFE,0xC6,0xC6,0x00},\n\
+                 {0xFC,0xC6,0xC6,0xFC,0xC6,0xC6,0xFC,0x00},\n\
+                 {0x7C,0xC6,0xC0,0xC0,0xC0,0xC6,0x7C,0x00},\n\
+                 {0xF8,0xCC,0xC6,0xC6,0xC6,0xCC,0xF8,0x00},\n\
+                 {0xFE,0xC0,0xC0,0xF8,0xC0,0xC0,0xFE,0x00},\n\
+                 {0xFE,0xC0,0xC0,0xF8,0xC0,0xC0,0xC0,0x00},\n\
+                 {0x7C,0xC6,0xC0,0xCE,0xC6,0xC6,0x7E,0x00},\n\
+                 {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00},\n\
+                 {0x7E,0x18,0x18,0x18,0x18,0x18,0x7E,0x00},\n\
+                 {0x06,0x06,0x06,0x06,0xC6,0xC6,0x7C,0x00},\n\
+                 {0xC6,0xCC,0xD8,0xF0,0xD8,0xCC,0xC6,0x00},\n\
+                 {0xC0,0xC0,0xC0,0xC0,0xC0,0xC0,0xFE,0x00},\n\
+                 {0xC6,0xEE,0xFE,0xD6,0xC6,0xC6,0xC6,0x00},\n\
+                 {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00},\n\
+                 {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},\n\
+                 {0xFC,0xC6,0xC6,0xFC,0xC0,0xC0,0xC0,0x00},\n\
+                 {0x7C,0xC6,0xC6,0xC6,0xD6,0xDC,0x76,0x00},\n\
+                 {0xFC,0xC6,0xC6,0xFC,0xD8,0xCC,0xC6,0x00},\n\
+                 {0x7C,0xC6,0xC0,0x7C,0x06,0xC6,0x7C,0x00},\n\
+                 {0xFE,0x18,0x18,0x18,0x18,0x18,0x18,0x00},\n\
+                 {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},\n\
+                 {0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x10,0x00},\n\
+                 {0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00},\n\
+                 {0xC6,0x6C,0x38,0x38,0x6C,0xC6,0xC6,0x00},\n\
+                 {0xC6,0xC6,0x6C,0x38,0x18,0x18,0x18,0x00},\n\
+                 {0xFE,0x06,0x0C,0x18,0x30,0x60,0xFE,0x00},\n\
+                 {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00},\n\
+                 {0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00},\n\
+                 {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00},\n\
+                 {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00},\n\
+                 {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFE},\n\
+                 {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00},\n\
+                 {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00},\n\
+                 {0xC0,0xC0,0xFC,0xC6,0xC6,0xC6,0xFC,0x00},\n\
+                 {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00},\n\
+                 {0x0C,0x0C,0x7C,0xCC,0xCC,0xCC,0x7E,0x00},\n\
+                 {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00},\n\
+                 {0x38,0x6C,0x60,0xF0,0x60,0x60,0x60,0x00},\n\
+                 {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x78},\n\
+                 {0xC0,0xC0,0xDC,0xE6,0xC6,0xC6,0xC6,0x00},\n\
+                 {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00},\n\
+                 {0x06,0x00,0x0E,0x06,0x06,0xC6,0xC6,0x7C},\n\
+                 {0xC0,0xC0,0xCC,0xD8,0xF0,0xD8,0xCC,0x00},\n\
+                 {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},\n\
+                 {0x00,0x00,0xEC,0xFE,0xD6,0xC6,0xC6,0x00},\n\
+                 {0x00,0x00,0xDC,0xE6,0xC6,0xC6,0xC6,0x00},\n\
+                 {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00},\n\
+                 {0x00,0x00,0xFC,0xC6,0xC6,0xFC,0xC0,0xC0},\n\
+                 {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x0C},\n\
+                 {0x00,0x00,0xDC,0xE6,0xC0,0xC0,0xC0,0x00},\n\
+                 {0x00,0x00,0x7E,0xC0,0x7C,0x06,0xFC,0x00},\n\
+                 {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00},\n\
+                 {0x00,0x00,0xC6,0xC6,0xC6,0xC6,0x7E,0x00},\n\
+                 {0x00,0x00,0xC6,0xC6,0x6C,0x38,0x10,0x00},\n\
+                 {0x00,0x00,0xC6,0xC6,0xD6,0xFE,0x6C,0x00},\n\
+                 {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00},\n\
+                 {0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0x7C},\n\
+                 {0x00,0x00,0xFE,0x0C,0x38,0x60,0xFE,0x00},\n\
+                 {0x1C,0x30,0x30,0x60,0x30,0x30,0x1C,0x00},\n\
+                 {0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00},\n\
+                 {0x70,0x18,0x18,0x0C,0x18,0x18,0x70,0x00},\n\
+                 {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}\n\
+             };\n\
+             static inline void fust_fb_text(int32_t x, int32_t y, const char* s, int32_t rgb) {\n\
+                 if (!_fust_fb_back || !s) return;\n\
+                 uint32_t c = (uint32_t)rgb;\n\
+                 int32_t cx = x;\n\
+                 int32_t cy = y;\n\
+                 for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {\n\
+                     unsigned char ch = *p;\n\
+                     if (ch == '\\n') { cx = x; cy += 8; continue; }\n\
+                     if (ch < 32 || ch > 126) ch = '?';\n\
+                     const uint8_t* glyph = _fust_font8x8[ch - 32];\n\
+                     for (int32_t row = 0; row < 8; ++row) {\n\
+                         int32_t py = cy + row;\n\
+                         if (py < 0 || py >= _fust_fb_h) continue;\n\
+                         uint8_t bits = glyph[row];\n\
+                         uint32_t* dst = _fust_fb_back + (size_t)py * (size_t)_fust_fb_w;\n\
+                         for (int32_t col = 0; col < 8; ++col) {\n\
+                             if (bits & (uint8_t)(0x80u >> col)) {\n\
+                                 int32_t px = cx + col;\n\
+                                 if (px >= 0 && px < _fust_fb_w) dst[px] = c;\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                     cx += 8;\n\
+                 }\n\
+             }\n\
+             static uint32_t* _fust_fb_prev = NULL;\n\
+             static inline void fust_fb_present(void) {\n\
+                 if (!_fust_fb_ptr || !_fust_fb_back) return;\n\
+                 if (!_fust_fb_prev) _fust_fb_prev = (uint32_t*)calloc((size_t)_fust_fb_w * (size_t)_fust_fb_h, 4);\n\
+                 size_t row_bytes = (size_t)_fust_fb_w * 4;\n\
+                 if (_fust_fb_bpp == 32) {\n\
+                     for (int32_t y = 0; y < _fust_fb_h; ++y) {\n\
+                         const uint32_t* src = _fust_fb_back + (size_t)y * (size_t)_fust_fb_w;\n\
+                         uint32_t* prv = _fust_fb_prev + (size_t)y * (size_t)_fust_fb_w;\n\
+                         if (memcmp(src, prv, row_bytes) != 0) {\n\
+                             memcpy(_fust_fb_ptr + (size_t)y * _fust_fb_stride, src, row_bytes);\n\
+                             memcpy(prv, src, row_bytes);\n\
+                         }\n\
+                     }\n\
+                 } else if (_fust_fb_bpp == 16) {\n\
+                     for (int32_t y = 0; y < _fust_fb_h; ++y) {\n\
+                         uint16_t* dst = (uint16_t*)(_fust_fb_ptr + (size_t)y * _fust_fb_stride);\n\
+                         const uint32_t* src = _fust_fb_back + (size_t)y * (size_t)_fust_fb_w;\n\
+                         for (int32_t x = 0; x < _fust_fb_w; ++x) {\n\
+                             uint32_t p = src[x];\n\
+                             dst[x] = (uint16_t)((((p >> 16) & 0xF8u) << 8) | (((p >> 8) & 0xFCu) << 3) | ((p & 0xF8u) >> 3));\n\
+                         }\n\
+                     }\n\
+                 } else if (_fust_fb_bpp == 24) {\n\
+                     for (int32_t y = 0; y < _fust_fb_h; ++y) {\n\
+                         uint8_t* dst = _fust_fb_ptr + (size_t)y * _fust_fb_stride;\n\
+                         const uint32_t* src = _fust_fb_back + (size_t)y * (size_t)_fust_fb_w;\n\
+                         for (int32_t x = 0; x < _fust_fb_w; ++x) {\n\
+                             uint32_t p = src[x];\n\
+                             dst[x * 3 + 0] = (uint8_t)(p & 0xFFu);\n\
+                             dst[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFFu);\n\
+                             dst[x * 3 + 2] = (uint8_t)((p >> 16) & 0xFFu);\n\
+                         }\n\
+                     }\n\
+                 }\n\
+             }\n\
+             static inline int32_t fust_fb_poll_key(void) {\n\
+                 _fust_init_stdin();\n\
+                 unsigned char ch = 0;\n\
+                 ssize_t r = read(STDIN_FILENO, &ch, 1);\n\
+                 if (r == 1) return (int32_t)ch;\n\
+                 return -1;\n\
+             }\n\
+             static inline void _fust_poll_mouse(void) {\n\
+                 if (_fust_mouse_fd < 0) return;\n\
+                 uint8_t buf[3];\n\
+                 while (read(_fust_mouse_fd, buf, 3) == 3) {\n\
+                     int32_t dx = (int32_t)(int8_t)buf[1];\n\
+                     int32_t dy = (int32_t)(int8_t)buf[2];\n\
+                     _fust_mouse_x += dx;\n\
+                     _fust_mouse_y -= dy;\n\
+                     if (_fust_fb_w > 0) {\n\
+                         if (_fust_mouse_x < 0) _fust_mouse_x = 0;\n\
+                         if (_fust_mouse_x >= _fust_fb_w) _fust_mouse_x = _fust_fb_w - 1;\n\
+                     }\n\
+                     if (_fust_fb_h > 0) {\n\
+                         if (_fust_mouse_y < 0) _fust_mouse_y = 0;\n\
+                         if (_fust_mouse_y >= _fust_fb_h) _fust_mouse_y = _fust_fb_h - 1;\n\
+                     }\n\
+                     _fust_mouse_btn = (int32_t)(buf[0] & 0x07u);\n\
+                 }\n\
+             }\n\
+             static inline int32_t fust_fb_mouse_x(void) { _fust_poll_mouse(); return _fust_mouse_x; }\n\
+             static inline int32_t fust_fb_mouse_y(void) { _fust_poll_mouse(); return _fust_mouse_y; }\n\
+             static inline int32_t fust_fb_mouse_btn(void) { _fust_poll_mouse(); return _fust_mouse_btn; }\n\
+             extern int usleep(unsigned int usec);\n\
+             static inline void fust_fb_sleep_ms(int32_t ms) {\n\
+                 if (ms > 0) usleep((unsigned int)ms * 1000u);\n\
+             }\n\
+             extern int kill(int pid, int sig);\n\
+             static inline int32_t fust_sys_kill(int32_t pid, int32_t sig) { return (int32_t)kill((int)pid, (int)sig); }\n\
+             static inline int32_t fust_sys_atoi(const char* s) { return s ? (int32_t)atoi(s) : 0; }\n\
+             static inline int32_t fust_sys_rename(const char* a, const char* b) { return (int32_t)rename(a, b); }\n\
+             static inline int32_t fust_sys_unlink(const char* p) { return (int32_t)unlink(p); }\n\
+             static inline FustString fust_sys_getcwd(void) {\n\
+                 char buf[1024];\n\
+                 if (!getcwd(buf, sizeof(buf))) return fust_string_from(\"/\");\n\
+                 return fust_string_from(buf);\n\
+             }\n\
+             static inline FustString fust_sys_uptime_str(void) {\n\
+                 FILE* f = fopen(\"/proc/uptime\", \"r\");\n\
+                 if (!f) return fust_string_from(\"0m 0s\");\n\
+                 double up = 0.0;\n\
+                 if (fscanf(f, \"%lf\", &up) != 1) up = 0.0;\n\
+                 fclose(f);\n\
+                 long sec = (long)up;\n\
+                 long hrs = sec / 3600;\n\
+                 long mins = (sec % 3600) / 60;\n\
+                 long rem = sec % 60;\n\
+                 char buf[64];\n\
+                 if (hrs > 0) snprintf(buf, sizeof(buf), \"%ldh %ldm %lds\", hrs, mins, rem);\n\
+                 else snprintf(buf, sizeof(buf), \"%ldm %lds\", mins, rem);\n\
+                 return fust_string_from(buf);\n\
+             }\n\
+             static inline int32_t fust_sys_mem_pct(void) {\n\
+                 FILE* f = fopen(\"/proc/meminfo\", \"r\");\n\
+                 if (!f) return 0;\n\
+                 char line[256];\n\
+                 long total = 0, avail = 0, free_kb = 0;\n\
+                 while (fgets(line, sizeof(line), f)) {\n\
+                     long val = 0;\n\
+                     if (sscanf(line, \"MemTotal: %ld\", &val) == 1) total = val;\n\
+                     else if (sscanf(line, \"MemAvailable: %ld\", &val) == 1) avail = val;\n\
+                     else if (sscanf(line, \"MemFree: %ld\", &val) == 1) free_kb = val;\n\
+                 }\n\
+                 fclose(f);\n\
+                 if (total <= 0) return 0;\n\
+                 long used = total - (avail > 0 ? avail : free_kb);\n\
+                 if (used < 0) used = 0;\n\
+                 return (int32_t)((used * 100) / total);\n\
+             }\n\
+             static inline int32_t fust_sys_cpu_pct(void) {\n\
+                 static unsigned long long prev_total = 0, prev_idle = 0;\n\
+                 FILE* f = fopen(\"/proc/stat\", \"r\");\n\
+                 if (!f) return 0;\n\
+                 unsigned long long u=0,n=0,s=0,idle=0,iow=0,irq=0,sirq=0,st=0;\n\
+                 if (fscanf(f, \"cpu %llu %llu %llu %llu %llu %llu %llu %llu\", &u,&n,&s,&idle,&iow,&irq,&sirq,&st) < 4) {\n\
+                     fclose(f); return 0;\n\
+                 }\n\
+                 fclose(f);\n\
+                 unsigned long long tot = u + n + s + idle + iow + irq + sirq + st;\n\
+                 unsigned long long idl = idle + iow;\n\
+                 unsigned long long dt = tot - prev_total;\n\
+                 unsigned long long di = idl - prev_idle;\n\
+                 prev_total = tot; prev_idle = idl;\n\
+                 if (dt == 0) return 1;\n\
+                 int pct = (int)(((dt - di) * 100ULL) / dt);\n\
+                 if (pct < 0) pct = 0; if (pct > 100) pct = 100;\n\
+                 return (int32_t)pct;\n\
+             }\n\
+             static inline FustString fust_sys_spawn_pipe(const char* line) {\n\
+                 if (!line || !*line) return fust_string_new();\n\
+                 char buf[4096];\n\
+                 strncpy(buf, line, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\\0';\n\
+                 char* argv[64]; int argc = 0; char* p = buf;\n\
+                 while (*p && argc < 63) {\n\
+                     while (*p == ' ' || *p == '\\t') p++;\n\
+                     if (!*p) break;\n\
+                     argv[argc++] = p;\n\
+                     while (*p && *p != ' ' && *p != '\\t') p++;\n\
+                     if (*p) { *p = '\\0'; p++; }\n\
+                 }\n\
+                 argv[argc] = NULL;\n\
+                 if (argc == 0) return fust_string_new();\n\
+                 int pfd[2];\n\
+                 if (pipe(pfd) != 0) return fust_string_from(\"pipe failed\");\n\
+                 int pid = fork();\n\
+                 if (pid == 0) {\n\
+                     dup2(pfd[1], 1); dup2(pfd[1], 2);\n\
+                     close(pfd[0]); close(pfd[1]);\n\
+                     execvp(argv[0], argv);\n\
+                     _exit(127);\n\
+                 }\n\
+                 close(pfd[1]);\n\
+                 FustString out = fust_string_new();\n\
+                 char tmp[1024];\n\
+                 ssize_t r;\n\
+                 while ((r = read(pfd[0], tmp, sizeof(tmp) - 1)) > 0) {\n\
+                     tmp[r] = '\\0';\n\
+                     fust_string_push_str(&out, tmp);\n\
+                 }\n\
+                 close(pfd[0]);\n\
+                 int st = 0;\n\
+                 if (pid > 0) waitpid(pid, &st, 0);\n\
+                 return out;\n\
              }\n\n\
              typedef struct { pthread_t handle; } FustThread;\n\
              static inline FustThread fust_thread_spawn_raw(void* (*fn)(void*)) {\n\
@@ -970,7 +1427,8 @@ impl<'a> Codegen<'a> {
         }
 
         if f.name == "main" && method_ctx.is_none() {
-            self.out.push_str("int main(void) {\n");
+            self.out.push_str("int main(int argc, char** argv) {\n");
+            self.out.push_str("    _fust_argc = argc;\n    _fust_argv = argv;\n");
             self.emit_block_body(&f.body, 1, ret_ty != Type::Unit);
             if ret_ty == Type::Unit {
                 self.emit_drops_top(1);
@@ -1349,6 +1807,15 @@ impl<'a> Codegen<'a> {
                             let ac = self.emit_expr(&args[0], level);
                             return format!("fust_string_eq({rc}, {ac})");
                         }
+                        "starts_with" => {
+                            let ac = self.emit_expr(&args[0], level);
+                            return format!("fust_string_starts_with({rc}, {ac})");
+                        }
+                        "slice" => {
+                            let s0 = self.emit_expr(&args[0], level);
+                            let s1 = self.emit_expr(&args[1], level);
+                            return format!("fust_string_slice({rc}, {s0}, {s1})");
+                        }
                         "free" => return format!("fust_string_free(&({rc}))"),
                         _ => {}
                     }
@@ -1480,6 +1947,105 @@ impl<'a> Codegen<'a> {
                 if callee == "fs_read" {
                     let p = self.emit_expr(&args[0], level);
                     return format!("fust_fs_read({p})");
+                }
+                if callee == "fs_list_dir" {
+                    let p = self.emit_expr(&args[0], level);
+                    return format!("fust_fs_list_dir({p})");
+                }
+                if callee == "read_line" {
+                    return "fust_read_line()".to_string();
+                }
+                if callee == "arg_count" {
+                    return "fust_arg_count()".to_string();
+                }
+                if callee == "arg_get" {
+                    let idx = self.emit_expr(&args[0], level);
+                    return format!("fust_arg_get({idx})");
+                }
+                if callee == "exec_line" {
+                    let cmd = self.emit_expr(&args[0], level);
+                    return format!("fust_exec_line({cmd})");
+                }
+                if callee == "fb_init" {
+                    return "fust_fb_init()".to_string();
+                }
+                if callee == "fb_width" {
+                    return "fust_fb_width()".to_string();
+                }
+                if callee == "fb_height" {
+                    return "fust_fb_height()".to_string();
+                }
+                if callee == "fb_clear" {
+                    let rgb = self.emit_expr(&args[0], level);
+                    return format!("fust_fb_clear({rgb})");
+                }
+                if callee == "fb_rect" {
+                    let x = self.emit_expr(&args[0], level);
+                    let y = self.emit_expr(&args[1], level);
+                    let w = self.emit_expr(&args[2], level);
+                    let h = self.emit_expr(&args[3], level);
+                    let rgb = self.emit_expr(&args[4], level);
+                    return format!("fust_fb_rect({x}, {y}, {w}, {h}, {rgb})");
+                }
+                if callee == "fb_text" {
+                    let x = self.emit_expr(&args[0], level);
+                    let y = self.emit_expr(&args[1], level);
+                    let s = self.emit_expr(&args[2], level);
+                    let rgb = self.emit_expr(&args[3], level);
+                    return format!("fust_fb_text({x}, {y}, {s}, {rgb})");
+                }
+                if callee == "fb_present" {
+                    return "fust_fb_present()".to_string();
+                }
+                if callee == "fb_poll_key" {
+                    return "fust_fb_poll_key()".to_string();
+                }
+                if callee == "fb_mouse_x" {
+                    return "fust_fb_mouse_x()".to_string();
+                }
+                if callee == "fb_mouse_y" {
+                    return "fust_fb_mouse_y()".to_string();
+                }
+                if callee == "fb_mouse_btn" {
+                    return "fust_fb_mouse_btn()".to_string();
+                }
+                if callee == "fb_sleep_ms" {
+                    let ms = self.emit_expr(&args[0], level);
+                    return format!("fust_fb_sleep_ms({ms})");
+                }
+                if callee == "sys_cpu_pct" {
+                    return "fust_sys_cpu_pct()".to_string();
+                }
+                if callee == "sys_mem_pct" {
+                    return "fust_sys_mem_pct()".to_string();
+                }
+                if callee == "sys_uptime_str" {
+                    return "fust_sys_uptime_str()".to_string();
+                }
+                if callee == "sys_getcwd" {
+                    return "fust_sys_getcwd()".to_string();
+                }
+                if callee == "sys_spawn_pipe" {
+                    let cmd = self.emit_expr(&args[0], level);
+                    return format!("fust_sys_spawn_pipe({cmd})");
+                }
+                if callee == "sys_atoi" {
+                    let s = self.emit_expr(&args[0], level);
+                    return format!("fust_sys_atoi({s})");
+                }
+                if callee == "sys_unlink" {
+                    let p = self.emit_expr(&args[0], level);
+                    return format!("fust_sys_unlink({p})");
+                }
+                if callee == "sys_kill" {
+                    let pid = self.emit_expr(&args[0], level);
+                    let sig = self.emit_expr(&args[1], level);
+                    return format!("fust_sys_kill({pid}, {sig})");
+                }
+                if callee == "sys_rename" {
+                    let a = self.emit_expr(&args[0], level);
+                    let b = self.emit_expr(&args[1], level);
+                    return format!("fust_sys_rename({a}, {b})");
                 }
                 if callee == "thread_spawn" {
                     if let ExprKind::Ident(fn_name) = &args[0].kind {

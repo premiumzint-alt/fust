@@ -1,0 +1,24 @@
+[window]
+opacity = 0.92
+padding = { x = 10, y = 10 }
+
+[font]
+size = 11.0
+
+[colors.primary]
+background = "#0E1718"
+foreground = "#FFFFFF"
+
+[colors.cursor]
+text = "#0E1718"
+cursor = "#4DB6AC"
+
+[colors.normal]
+black = "#182829"
+red = "#FF5F57"
+green = "#4DB6AC"
+yellow = "#FEBC2E"
+blue = "#29B6F6"
+magenta = "#AB47BC"
+cyan = "#26A69A"
+white = "#FFFFFF"

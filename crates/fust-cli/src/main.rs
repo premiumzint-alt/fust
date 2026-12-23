@@ -22,6 +22,11 @@ fn main() {
     let raw_target = &args[2];
     let release = args.iter().any(|a| a == "-O" || a == "--release");
     let use_llvm = args.iter().any(|a| a == "--llvm");
+    let is_static = args.iter().any(|a| a == "--static");
+    let out_override: Option<PathBuf> = args
+        .windows(2)
+        .find(|w| w[0] == "-o")
+        .map(|w| PathBuf::from(&w[1]));
 
     if cmd == "new" {
         cmd_new(raw_target);
@@ -93,20 +98,25 @@ fn main() {
             print!("{code}");
         }
         "build" => {
-            let out_bin = default_bin_path(target);
+            let out_bin = out_override.unwrap_or_else(|| default_bin_path(target));
+            if let Some(parent) = out_bin.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
             if use_llvm {
-                compile_llvm_binary(&code, &out_bin, release);
+                compile_llvm_binary(&code, &out_bin, release, is_static);
             } else {
-                compile_c_binary(&code, &out_bin, release);
+                compile_c_binary(&code, &out_bin, release, is_static);
             }
             println!("Built `{}`", out_bin.display());
         }
         "run" => {
             let out_bin = default_bin_path(target);
             if use_llvm {
-                compile_llvm_binary(&code, &out_bin, release);
+                compile_llvm_binary(&code, &out_bin, release, is_static);
             } else {
-                compile_c_binary(&code, &out_bin, release);
+                compile_c_binary(&code, &out_bin, release, is_static);
             }
             let status = Command::new(&out_bin)
                 .status()
@@ -225,7 +235,7 @@ fn cmd_test(target: &str, release: bool) {
             }
         };
         let out_bin = default_bin_path(&path_str);
-        compile_c_binary(&c_code, &out_bin, release);
+        compile_c_binary(&c_code, &out_bin, release, false);
         let res = Command::new(&out_bin).output();
         let _ = fs::remove_file(&out_bin);
         match res {
@@ -273,16 +283,20 @@ fn compile_to_llvm(filename: &str, source: &str) -> Result<String, Vec<Diagnosti
     Ok(fust_codegen_llvm::emit_llvm(&ast, &checked))
 }
 
-fn compile_llvm_binary(ir_code: &str, out_bin: &Path, release: bool) {
+fn compile_llvm_binary(ir_code: &str, out_bin: &Path, release: bool, is_static: bool) {
     let ll_path = out_bin.with_extension("ll");
     if let Err(e) = fs::write(&ll_path, ir_code) {
         eprintln!("error: failed to write temporary LLVM IR file: {e}");
         process::exit(1);
     }
     let opt = if release { "-O3" } else { "-O0" };
-    let status = Command::new("clang")
-        .arg(opt)
-        .arg("-Wno-override-module")
+    let mut cmd = Command::new("clang");
+    cmd.arg(opt)
+        .arg("-Wno-override-module");
+    if is_static {
+        cmd.arg("-static");
+    }
+    let status = cmd
         .arg(&ll_path)
         .arg("-lm")
         .arg("-lpthread")
@@ -348,7 +362,7 @@ fn default_bin_path(file_path: &str) -> PathBuf {
     env::temp_dir().join(format!("fust_bin_{stem}_{}", process::id()))
 }
 
-fn compile_c_binary(c_code: &str, out_bin: &Path, release: bool) {
+fn compile_c_binary(c_code: &str, out_bin: &Path, release: bool, is_static: bool) {
     let c_path = out_bin.with_extension("c");
     if let Err(e) = fs::write(&c_path, c_code) {
         eprintln!("error: failed to write temporary C file: {e}");
@@ -370,6 +384,9 @@ fn compile_c_binary(c_code: &str, out_bin: &Path, release: bool) {
         .arg("-Wno-unused-function");
     if cc == "clang" {
         cmd.arg("-Wno-parentheses-equality");
+    }
+    if is_static {
+        cmd.arg("-static");
     }
     let status = cmd
         .arg(&c_path)

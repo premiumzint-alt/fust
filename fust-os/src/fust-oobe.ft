@@ -1,0 +1,32 @@
+// Fust OS First-Boot OOBE (Out-of-Box Experience) Wizard
+// Runs a graphical GTK wizard (yad) when inside Wayland/X11, or CLI setup in headless mode.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn system(cmd: str) -> i32;
+
+fn main() {
+    if access("/etc/fust-os/.oobe-done", 0) == 0 {
+        println("[fust-oobe] OOBE already completed.");
+    } else {
+        println("==================================================");
+        println("   Welcome to Fust Linux OS — First-Boot OOBE     ");
+        println("==================================================");
+
+        // If running inside Wayland/X11 and yad is installed, show graphical OOBE wizard
+        if access("/usr/bin/yad", 1) == 0 {
+            system("yad --title='Fust OS — First-Boot Setup' --width=460 --form --text='ยินดีต้อนรับสู่ Fust Linux OS\\nตั้งค่าภาษา เขตเวลา และบัญชีผู้ใช้เริ่มต้น' --field='Language / Region:CB' 'Thai (th_TH.UTF-8 · ICT +7)!English (en_US.UTF-8)' --field='Keyboard:CB' 'Thai + English (Alt+Shift)!US English' --button='Continue & Apply:0' >/tmp/fust-oobe.ans 2>/dev/null || true");
+        }
+
+        // Apply Language, Region (Thailand ICT +7 default), Keyboard & Network
+        system("sudo localectl set-locale LANG=th_TH.UTF-8 2>/dev/null || true");
+        system("sudo timedatectl set-timezone Asia/Bangkok 2>/dev/null || true");
+        system("sudo timedatectl set-ntp true 2>/dev/null || true");
+        system("sudo localectl set-x11-keymap th,us '' '' grp:alt_shift_toggle 2>/dev/null || true");
+        if access("/usr/bin/nmcli", 1) == 0 {
+            system("nmcli radio wifi on 2>/dev/null || true");
+        }
+        system("sudo mkdir -p /etc/fust-os && printf 'THEME=dark-teal\nACCENT=#4DB6AC\nANIMATIONS=true\nFONT=Inter\n' | sudo tee /etc/fust-os/theme.conf >/dev/null");
+        system("sudo touch /etc/fust-os/.oobe-done");
+        println("[fust-oobe] Setup complete! Launching Fust Shell...");
+    }
+}
