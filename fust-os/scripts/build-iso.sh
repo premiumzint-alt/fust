@@ -28,6 +28,10 @@ if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
 fi
 
 echo "[2/6] Compiling Fust User-Space DE & System Tools..."
+if [ ! -x "$FUST_BIN" ]; then
+  echo "Fust compiler not found at $FUST_BIN — building via cargo..."
+  (cd "$ROOT_DIR" && cargo build --release)
+fi
 mkdir -p "$BUILD_DIR/fust-bin"
 for bin in fust-wm fust-shell fust-launch fust-settings fust-oobe fust-update; do
   "$FUST_BIN" build "$OS_DIR/src/${bin}.ft" -O -o "$BUILD_DIR/fust-bin/${bin}"
