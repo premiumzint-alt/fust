@@ -1,0 +1,408 @@
+// Fust fust-edit — replaces Rust msedit (/usr/bin/fust-edit)
+// Supports --help, --version, --append, --set via fs_read/fs_write,
+// interactive line/append/save editor, and nano/vi handoff when on a TTY.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn isatty(fd: i32) -> i32;
+extern "C" fn exit(code: i32);
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut res = -1;
+    for i in 0..slen {
+        if res < 0 {
+            let c = s.slice(i, i + 1);
+            if c.eq(ch) {
+                res = i;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    res
+}
+
+fn trim_cr(line_raw: str) -> String {
+    let line = String::from(line_raw);
+    let rlen = line.len();
+    let mut out = String::new();
+    if rlen > 0 {
+        let last = line.slice(rlen - 1, rlen);
+        if last.eq("\r") {
+            let sub = line.slice(0, rlen - 1);
+            out.push_str(sub.as_str());
+            sub.free();
+        } else {
+            out.push_str(line.as_str());
+        }
+        last.free();
+    }
+    line.free();
+    out
+}
+
+fn parse_positive_int(s_raw: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut val = 0;
+    let mut bad = slen == 0;
+    for i in 0..slen {
+        if !bad {
+            let c = s.slice(i, i + 1);
+            let mut d = -1;
+            if c.eq("0") { d = 0; }
+            else if c.eq("1") { d = 1; }
+            else if c.eq("2") { d = 2; }
+            else if c.eq("3") { d = 3; }
+            else if c.eq("4") { d = 4; }
+            else if c.eq("5") { d = 5; }
+            else if c.eq("6") { d = 6; }
+            else if c.eq("7") { d = 7; }
+            else if c.eq("8") { d = 8; }
+            else if c.eq("9") { d = 9; }
+            c.free();
+            if d < 0 {
+                bad = true;
+            } else {
+                val = val * 10 + d;
+            }
+        }
+    }
+    s.free();
+    if bad {
+        return -1;
+    }
+    val
+}
+
+fn print_numbered_lines(buf_raw: str) {
+    let buf = String::from(buf_raw);
+    let blen = buf.len();
+    if blen == 0 {
+        println("(empty file)");
+    } else {
+        let mut pos = 0;
+        let mut line_no = 1;
+        while pos < blen {
+            let rest = buf.slice(pos, blen);
+            let nl = find_char(rest.as_str(), "\n");
+            let mut line_end = blen;
+            if nl >= 0 {
+                line_end = pos + nl;
+            }
+            rest.free();
+            let line = buf.slice(pos, line_end);
+            println(line_no, "|", line.as_str());
+            line.free();
+            line_no = line_no + 1;
+            pos = line_end + 1;
+        }
+    }
+    buf.free();
+}
+
+fn set_line_in_buf(buf_raw: str, target_line: i64, new_text: str) -> String {
+    let buf = String::from(buf_raw);
+    let blen = buf.len();
+    let mut out = String::new();
+    let mut pos = 0;
+    let mut line_no = 1;
+    let mut replaced = false;
+    while pos < blen {
+        let rest = buf.slice(pos, blen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = blen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        if line_no == target_line {
+            out.push_str(new_text);
+            out.push_str("\n");
+            replaced = true;
+        } else {
+            let line = buf.slice(pos, line_end);
+            out.push_str(line.as_str());
+            out.push_str("\n");
+            line.free();
+        }
+        line_no = line_no + 1;
+        pos = line_end + 1;
+    }
+    if !replaced && target_line == line_no {
+        out.push_str(new_text);
+        out.push_str("\n");
+    }
+    buf.free();
+    out
+}
+
+fn delete_line_in_buf(buf_raw: str, target_line: i64) -> String {
+    let buf = String::from(buf_raw);
+    let blen = buf.len();
+    let mut out = String::new();
+    let mut pos = 0;
+    let mut line_no = 1;
+    while pos < blen {
+        let rest = buf.slice(pos, blen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = blen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        if line_no != target_line {
+            let line = buf.slice(pos, line_end);
+            out.push_str(line.as_str());
+            out.push_str("\n");
+            line.free();
+        }
+        line_no = line_no + 1;
+        pos = line_end + 1;
+    }
+    buf.free();
+    out
+}
+
+fn handoff_tty_editor(path: str) -> i32 {
+    let mut rc: i32 = -1;
+    if access("/usr/bin/nano", 1) == 0 {
+        let mut cmd = String::from("nano ");
+        cmd.push_str(path);
+        rc = exec_status(cmd.as_str());
+        cmd.free();
+    } else if access("/usr/bin/vi", 1) == 0 {
+        let mut cmd = String::from("vi ");
+        cmd.push_str(path);
+        rc = exec_status(cmd.as_str());
+        cmd.free();
+    }
+    rc
+}
+
+fn print_help() {
+    println("fust-edit (Fust replacement for msedit)");
+    println("Usage:");
+    println("  fust-edit <file>                  Edit file (nano/vi on TTY, or interactive line editor)");
+    println("  fust-edit --line <file>           Force built-in interactive line editor");
+    println("  fust-edit --set <file> <text>     Overwrite <file> with <text> via fs_write");
+    println("  fust-edit --append <file> <text>  Append <text> to <file> via fs_read/fs_write");
+    println("  fust-edit --version               Show version");
+    println("  fust-edit --help                  Show this help message");
+}
+
+fn run_interactive_editor(path: str) -> i32 {
+    let mut buf = fs_read(path);
+    println("fust-edit:", path, "(commands: p=print, a <txt>=append, s <n> <txt>=set, d <n>=del, w=save, wq=save+quit, q=quit, nano, vi)");
+    print_numbered_lines(buf.as_str());
+
+    let mut running = true;
+    let mut rc: i32 = 0;
+    while running {
+        print("edit> ");
+        let cmd = read_line();
+        if cmd.len() == 0 {
+            running = false;
+        } else if cmd.eq("q") || cmd.eq("quit") {
+            running = false;
+        } else if cmd.eq("p") || cmd.eq("print") {
+            print_numbered_lines(buf.as_str());
+        } else if cmd.eq("w") || cmd.eq("save") {
+            if fs_write(path, buf.as_str()) {
+                println("Saved:", path);
+            } else {
+                eprintln("fust-edit: failed to write", path);
+                rc = 1;
+            }
+        } else if cmd.eq("wq") {
+            if fs_write(path, buf.as_str()) {
+                println("Saved:", path);
+            } else {
+                eprintln("fust-edit: failed to write", path);
+                rc = 1;
+            }
+            running = false;
+        } else if cmd.starts_with("a ") {
+            let txt = cmd.slice(2, cmd.len());
+            if buf.len() > 0 {
+                let last = buf.slice(buf.len() - 1, buf.len());
+                if !last.eq("\n") {
+                    buf.push_str("\n");
+                }
+                last.free();
+            }
+            buf.push_str(txt.as_str());
+            buf.push_str("\n");
+            txt.free();
+        } else if cmd.starts_with("s ") {
+            let rest = cmd.slice(2, cmd.len());
+            let sp = find_char(rest.as_str(), " ");
+            if sp > 0 {
+                let num_s = rest.slice(0, sp);
+                let txt = rest.slice(sp + 1, rest.len());
+                let lno = parse_positive_int(num_s.as_str());
+                if lno > 0 {
+                    let next = set_line_in_buf(buf.as_str(), lno, txt.as_str());
+                    buf.free();
+                    buf = next;
+                } else {
+                    eprintln("fust-edit: invalid line number");
+                }
+                num_s.free();
+                txt.free();
+            } else {
+                eprintln("Usage: s <line_number> <text>");
+            }
+            rest.free();
+        } else if cmd.starts_with("d ") {
+            let num_s = cmd.slice(2, cmd.len());
+            let lno = parse_positive_int(num_s.as_str());
+            if lno > 0 {
+                let next = delete_line_in_buf(buf.as_str(), lno);
+                buf.free();
+                buf = next;
+            } else {
+                eprintln("fust-edit: invalid line number");
+            }
+            num_s.free();
+        } else if cmd.eq("nano") {
+            fs_write(path, buf.as_str());
+            let mut sh = String::from("nano ");
+            sh.push_str(path);
+            exec_status(sh.as_str());
+            sh.free();
+            buf.free();
+            buf = fs_read(path);
+        } else if cmd.eq("vi") {
+            fs_write(path, buf.as_str());
+            let mut sh = String::from("vi ");
+            sh.push_str(path);
+            exec_status(sh.as_str());
+            sh.free();
+            buf.free();
+            buf = fs_read(path);
+        } else {
+            println("Unknown command. Use: p, a <text>, s <n> <text>, d <n>, w, wq, q, nano, vi");
+        }
+        cmd.free();
+    }
+    buf.free();
+    rc
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs < 2 {
+        print_help();
+        exit(0);
+    }
+
+    let a1 = arg_get(1);
+    let mut rc: i32 = 0;
+
+    if a1.eq("--help") || a1.eq("-h") {
+        print_help();
+    } else if a1.eq("--version") || a1.eq("-v") {
+        println("fust-edit 1.0.0 (Fust OS)");
+    } else if a1.eq("--set") {
+        if nargs < 4 {
+            eprintln("Usage: fust-edit --set <file> <text>");
+            rc = 1;
+        } else {
+            let path = arg_get(2);
+            let txt = arg_get(3);
+            let mut out = String::from(txt.as_str());
+            out.push_str("\n");
+            if !fs_write(path.as_str(), out.as_str()) {
+                eprintln("fust-edit: failed to write", path.as_str());
+                rc = 1;
+            }
+            out.free();
+            txt.free();
+            path.free();
+        }
+    } else if a1.eq("--append") {
+        if nargs < 4 {
+            eprintln("Usage: fust-edit --append <file> <text>");
+            rc = 1;
+        } else {
+            let path = arg_get(2);
+            let txt = arg_get(3);
+            let mut content = fs_read(path.as_str());
+            if content.len() > 0 {
+                let last = content.slice(content.len() - 1, content.len());
+                if !last.eq("\n") {
+                    content.push_str("\n");
+                }
+                last.free();
+            }
+            content.push_str(txt.as_str());
+            content.push_str("\n");
+            if !fs_write(path.as_str(), content.as_str()) {
+                eprintln("fust-edit: failed to write", path.as_str());
+                rc = 1;
+            }
+            content.free();
+            txt.free();
+            path.free();
+        }
+    } else if a1.eq("--line") {
+        if nargs < 3 {
+            eprintln("Usage: fust-edit --line <file>");
+            rc = 1;
+        } else {
+            let path = arg_get(2);
+            rc = run_interactive_editor(path.as_str());
+            path.free();
+        }
+    } else {
+        if nargs >= 4 {
+            let a2 = arg_get(2);
+            let a3 = arg_get(3);
+            if a2.eq("--set") {
+                let mut out = String::from(a3.as_str());
+                out.push_str("\n");
+                if !fs_write(a1.as_str(), out.as_str()) {
+                    eprintln("fust-edit: failed to write", a1.as_str());
+                    rc = 1;
+                }
+                out.free();
+            } else if a2.eq("--append") {
+                let mut content = fs_read(a1.as_str());
+                if content.len() > 0 {
+                    let last = content.slice(content.len() - 1, content.len());
+                    if !last.eq("\n") {
+                        content.push_str("\n");
+                    }
+                    last.free();
+                }
+                content.push_str(a3.as_str());
+                content.push_str("\n");
+                if !fs_write(a1.as_str(), content.as_str()) {
+                    eprintln("fust-edit: failed to write", a1.as_str());
+                    rc = 1;
+                }
+                content.free();
+            } else {
+                rc = run_interactive_editor(a1.as_str());
+            }
+            a3.free();
+            a2.free();
+        } else {
+            if isatty(0) == 1 && isatty(1) == 1 {
+                let hrc = handoff_tty_editor(a1.as_str());
+                if hrc >= 0 {
+                    rc = hrc;
+                } else {
+                    rc = run_interactive_editor(a1.as_str());
+                }
+            } else {
+                rc = run_interactive_editor(a1.as_str());
+            }
+        }
+    }
+
+    a1.free();
+    exit(rc);
+}

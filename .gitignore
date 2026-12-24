@@ -6,5 +6,6 @@ target/
 *.out
 /tmp/
 fust-os/build/
+fust-os/fust-bin/
 __pycache__/
 *.pyc

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Fust OS
+Comment=Fust Desktop Environment (Sway + Dark Teal Frosted Glass)
+Exec=/usr/bin/fust-wm
+Type=Application
+DesktopNames=FustOS;sway

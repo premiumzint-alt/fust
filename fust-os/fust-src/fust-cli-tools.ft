@@ -1,0 +1,415 @@
+// Fust fust-cli — multi-call CLI utilities (/usr/bin/fust-cli)
+// Supports ls, cat, find, grep, df subcommands (and busybox-style argv[0] dispatch)
+// using Fust builtins: fs_list_dir, fs_read, env_get, exec_status, eprintln.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn exit(code: i32);
+
+fn ends_with(s_raw: str, suffix: str) -> bool {
+    let s = String::from(s_raw);
+    let suf = String::from(suffix);
+    let slen = s.len();
+    let suflen = suf.len();
+    let mut ok = false;
+    if slen >= suflen {
+        let tail = s.slice(slen - suflen, slen);
+        ok = tail.eq(suffix);
+        tail.free();
+    }
+    suf.free();
+    s.free();
+    ok
+}
+
+fn contains_str(s_raw: str, needle: str) -> bool {
+    let s = String::from(s_raw);
+    let n = String::from(needle);
+    let nlen = n.len();
+    let slen = s.len();
+    n.free();
+    let mut found = false;
+    if nlen == 0 {
+        found = true;
+    } else if nlen <= slen {
+        let limit = slen - nlen + 1;
+        for i in 0..limit {
+            if !found {
+                let sub = s.slice(i, i + nlen);
+                if sub.eq(needle) {
+                    found = true;
+                }
+                sub.free();
+            }
+        }
+    }
+    s.free();
+    found
+}
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut res = -1;
+    for i in 0..slen {
+        if res < 0 {
+            let c = s.slice(i, i + 1);
+            if c.eq(ch) {
+                res = i;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    res
+}
+
+fn is_dir(path: str) -> bool {
+    let mut cmd = String::from("test -d '");
+    cmd.push_str(path);
+    cmd.push_str("'");
+    let rc = exec_status(cmd.as_str());
+    cmd.free();
+    rc == 0
+}
+
+fn cmd_ls(start_idx: i32, nargs: i32) -> i32 {
+    let mut show_all = false;
+    let mut target = String::from(".");
+    let mut has_target = false;
+
+    for i in start_idx..nargs {
+        let arg = arg_get(i);
+        if arg.eq("-a") || arg.eq("--all") {
+            show_all = true;
+        } else if !arg.starts_with("-") && !has_target {
+            target.free();
+            target = arg.slice(0, arg.len());
+            has_target = true;
+        }
+        arg.free();
+    }
+
+    let mut rc: i32 = 0;
+    if access(target.as_str(), 0) != 0 {
+        eprintln("ls: cannot access:", target.as_str());
+        rc = 1;
+    } else {
+        let entries = fs_list_dir(target.as_str());
+        let elen = entries.len();
+        if elen == 0 && !is_dir(target.as_str()) {
+            println(target.as_str());
+        } else {
+            let mut pos = 0;
+            while pos < elen {
+                let rest = entries.slice(pos, elen);
+                let nl = find_char(rest.as_str(), "\n");
+                let mut line_end = elen;
+                if nl >= 0 {
+                    line_end = pos + nl;
+                }
+                rest.free();
+                let entry = entries.slice(pos, line_end);
+                if entry.len() > 0 {
+                    if show_all || !entry.starts_with(".") {
+                        println(entry.as_str());
+                    }
+                }
+                entry.free();
+                pos = line_end + 1;
+            }
+        }
+        entries.free();
+    }
+    target.free();
+    rc
+}
+
+fn cmd_cat(start_idx: i32, nargs: i32) -> i32 {
+    let mut number_lines = false;
+    let mut file_count = 0;
+    let mut rc: i32 = 0;
+
+    for i in start_idx..nargs {
+        let arg = arg_get(i);
+        if arg.eq("-n") {
+            number_lines = true;
+        } else {
+            file_count = file_count + 1;
+            if access(arg.as_str(), 4) != 0 {
+                eprintln("cat: cannot read:", arg.as_str());
+                rc = 1;
+            } else {
+                let content = fs_read(arg.as_str());
+                if !number_lines {
+                    print(content.as_str());
+                } else {
+                    let clen = content.len();
+                    let mut pos = 0;
+                    let mut lno = 1;
+                    while pos < clen {
+                        let rest = content.slice(pos, clen);
+                        let nl = find_char(rest.as_str(), "\n");
+                        let mut line_end = clen;
+                        if nl >= 0 {
+                            line_end = pos + nl;
+                        }
+                        rest.free();
+                        let line = content.slice(pos, line_end);
+                        println(lno, "\t", line.as_str());
+                        line.free();
+                        lno = lno + 1;
+                        pos = line_end + 1;
+                    }
+                }
+                content.free();
+            }
+        }
+        arg.free();
+    }
+
+    if file_count == 0 {
+        eprintln("Usage: fust-cli cat [-n] <file>...");
+        rc = 1;
+    }
+    rc
+}
+
+fn walk_find(dir: str, name_filter: str) {
+    if contains_str(dir, name_filter) {
+        println(dir);
+    }
+    if !is_dir(dir) {
+        return;
+    }
+    let entries = fs_list_dir(dir);
+    let elen = entries.len();
+    let mut pos = 0;
+    while pos < elen {
+        let rest = entries.slice(pos, elen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = elen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let entry = entries.slice(pos, line_end);
+        if entry.len() > 0 {
+            let mut full = String::from(dir);
+            if !ends_with(full.as_str(), "/") {
+                full.push_str("/");
+            }
+            full.push_str(entry.as_str());
+            if is_dir(full.as_str()) {
+                walk_find(full.as_str(), name_filter);
+            } else {
+                if contains_str(entry.as_str(), name_filter) {
+                    println(full.as_str());
+                }
+            }
+            full.free();
+        }
+        entry.free();
+        pos = line_end + 1;
+    }
+    entries.free();
+}
+
+fn cmd_find(start_idx: i32, nargs: i32) -> i32 {
+    let mut dir = String::from(".");
+    let mut has_dir = false;
+    let mut name_filter = String::new();
+    let mut expect_name = false;
+
+    for i in start_idx..nargs {
+        let arg = arg_get(i);
+        if expect_name {
+            name_filter.free();
+            name_filter = arg.slice(0, arg.len());
+            expect_name = false;
+        } else if arg.eq("-name") {
+            expect_name = true;
+        } else if !arg.starts_with("-") && !has_dir {
+            dir.free();
+            dir = arg.slice(0, arg.len());
+            has_dir = true;
+        }
+        arg.free();
+    }
+
+    let mut rc: i32 = 0;
+    if access(dir.as_str(), 0) != 0 {
+        eprintln("find: path not found:", dir.as_str());
+        rc = 1;
+    } else {
+        walk_find(dir.as_str(), name_filter.as_str());
+    }
+    dir.free();
+    name_filter.free();
+    rc
+}
+
+fn cmd_grep(start_idx: i32, nargs: i32) -> i32 {
+    let mut show_line_num = false;
+    let mut pattern = String::new();
+    let mut has_pattern = false;
+    let mut files = String::new();
+    let mut file_count = 0;
+
+    for i in start_idx..nargs {
+        let arg = arg_get(i);
+        if arg.eq("-n") {
+            show_line_num = true;
+        } else if !has_pattern {
+            pattern.free();
+            pattern = arg.slice(0, arg.len());
+            has_pattern = true;
+        } else {
+            files.push_str(arg.as_str());
+            files.push_str("\n");
+            file_count = file_count + 1;
+        }
+        arg.free();
+    }
+
+    let mut matched = false;
+    let mut rc: i32 = 0;
+    if !has_pattern || file_count == 0 {
+        eprintln("Usage: fust-cli grep [-n] <pattern> <file>...");
+        rc = 1;
+    } else {
+        let flen = files.len();
+        let mut fpos = 0;
+        while fpos < flen {
+            let frest = files.slice(fpos, flen);
+            let fnl = find_char(frest.as_str(), "\n");
+            let mut fend = flen;
+            if fnl >= 0 {
+                fend = fpos + fnl;
+            }
+            frest.free();
+            let fpath = files.slice(fpos, fend);
+            if fpath.len() > 0 {
+                if access(fpath.as_str(), 4) != 0 {
+                    eprintln("grep: cannot read:", fpath.as_str());
+                    rc = 2;
+                } else {
+                    let content = fs_read(fpath.as_str());
+                    let clen = content.len();
+                    let mut pos = 0;
+                    let mut lno = 1;
+                    while pos < clen {
+                        let rest = content.slice(pos, clen);
+                        let nl = find_char(rest.as_str(), "\n");
+                        let mut line_end = clen;
+                        if nl >= 0 {
+                            line_end = pos + nl;
+                        }
+                        rest.free();
+                        let line = content.slice(pos, line_end);
+                        if contains_str(line.as_str(), pattern.as_str()) {
+                            matched = true;
+                            if file_count > 1 && show_line_num {
+                                println(fpath.as_str(), ":", lno, ":", line.as_str());
+                            } else if file_count > 1 {
+                                println(fpath.as_str(), ":", line.as_str());
+                            } else if show_line_num {
+                                println(lno, ":", line.as_str());
+                            } else {
+                                println(line.as_str());
+                            }
+                        }
+                        line.free();
+                        lno = lno + 1;
+                        pos = line_end + 1;
+                    }
+                    content.free();
+                }
+            }
+            fpath.free();
+            fpos = fend + 1;
+        }
+        if rc == 0 && !matched {
+            rc = 1;
+        }
+    }
+
+    pattern.free();
+    files.free();
+    rc
+}
+
+fn cmd_df(start_idx: i32, nargs: i32) -> i32 {
+    let mut cmd = String::from("df");
+    if start_idx >= nargs {
+        cmd.push_str(" -h");
+    } else {
+        for i in start_idx..nargs {
+            let arg = arg_get(i);
+            cmd.push_str(" ");
+            cmd.push_str(arg.as_str());
+            arg.free();
+        }
+    }
+    let rc = exec_status(cmd.as_str());
+    cmd.free();
+    rc
+}
+
+fn print_help() {
+    println("fust-cli (Fust multi-call CLI utilities)");
+    println("Usage:");
+    println("  fust-cli ls [-a] [dir]                List directory entries");
+    println("  fust-cli cat [-n] <file>...           Print file contents");
+    println("  fust-cli find [dir] [-name substr]    Find files and directories");
+    println("  fust-cli grep [-n] <pattern> <file>   Search for pattern in files");
+    println("  fust-cli df [args...]                 Show filesystem disk space usage");
+    println("  fust-cli --help                       Show this help message");
+}
+
+fn main() {
+    let nargs = arg_count();
+    let argv0 = arg_get(0);
+    let mut rc: i32 = 0;
+
+    if ends_with(argv0.as_str(), "/ls") || argv0.eq("ls") {
+        rc = cmd_ls(1, nargs);
+    } else if ends_with(argv0.as_str(), "/cat") || argv0.eq("cat") {
+        rc = cmd_cat(1, nargs);
+    } else if ends_with(argv0.as_str(), "/find") || argv0.eq("find") {
+        rc = cmd_find(1, nargs);
+    } else if ends_with(argv0.as_str(), "/grep") || argv0.eq("grep") {
+        rc = cmd_grep(1, nargs);
+    } else if ends_with(argv0.as_str(), "/df") || argv0.eq("df") {
+        rc = cmd_df(1, nargs);
+    } else if nargs < 2 {
+        print_help();
+    } else {
+        let sub = arg_get(1);
+        if sub.eq("--help") || sub.eq("-h") || sub.eq("help") {
+            print_help();
+        } else if sub.eq("ls") {
+            rc = cmd_ls(2, nargs);
+        } else if sub.eq("cat") {
+            rc = cmd_cat(2, nargs);
+        } else if sub.eq("find") {
+            rc = cmd_find(2, nargs);
+        } else if sub.eq("grep") {
+            rc = cmd_grep(2, nargs);
+        } else if sub.eq("df") {
+            rc = cmd_df(2, nargs);
+        } else {
+            eprintln("fust-cli: unknown subcommand:", sub.as_str());
+            print_help();
+            rc = 1;
+        }
+        sub.free();
+    }
+
+    let user_hint = env_get("FUST_CLI_DEBUG");
+    if user_hint.len() > 0 {
+        eprintln("fust-cli: exit", rc);
+    }
+    user_hint.free();
+    argv0.free();
+    exit(rc);
+}

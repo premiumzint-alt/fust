@@ -1,0 +1,49 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 30,
+  "spacing": 6,
+  "modules-left": ["sway/workspaces", "custom/launcher"],
+  "modules-center": ["clock"],
+  "modules-right": ["cpu", "memory", "pulseaudio", "network", "battery", "custom/settings"],
+  "sway/workspaces": {
+    "disable-scroll": false,
+    "all-outputs": true,
+    "format": "{name}"
+  },
+  "custom/launcher": {
+    "format": "Apps",
+    "on-click": "wofi --show drun --prompt 'Search apps...'",
+    "tooltip": false
+  },
+  "clock": {
+    "format": "{:%a %d %b %H:%M}",
+    "tooltip-format": "{:%Y-%m-%d %H:%M:%S}"
+  },
+  "cpu": {
+    "format": "CPU {usage}%",
+    "interval": 2
+  },
+  "memory": {
+    "format": "RAM {used:0.1f}G/{total:0.1f}G",
+    "interval": 3
+  },
+  "pulseaudio": {
+    "format": "Vol {volume}%",
+    "format-muted": "Muted",
+    "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+  },
+  "network": {
+    "format-wifi": "{essid} ({signalStrength}%)",
+    "format-ethernet": "Ethernet",
+    "format-disconnected": "Offline"
+  },
+  "battery": {
+    "format": "Bat {capacity}%"
+  },
+  "custom/settings": {
+    "format": "Settings",
+    "on-click": "/usr/bin/fust-settings",
+    "tooltip": false
+  }
+}

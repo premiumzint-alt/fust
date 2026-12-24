@@ -1,0 +1,111 @@
+// Fust OS Unified System Updater for Bazzite (Fedora Atomic 45)
+// Executes bootc/rpm-ostree OS image upgrades, Flatpak updates, and ujust update,
+// with --check mode and yad GUI notifications when in Wayland/X11.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn system(cmd: str) -> i32;
+extern "C" fn strcmp(a: str, b: str) -> i32;
+
+fn notify_yad(kind: str) {
+    if access("/usr/bin/yad", 1) == 0 {
+        if strcmp(kind, "error") == 0 {
+            system("if [ -n \"$WAYLAND_DISPLAY$DISPLAY\" ]; then yad --error --title='Fust OS Updater' --text='System update failed. Check network or logs.' 2>/dev/null || true; fi");
+        } else {
+            system("if [ -n \"$WAYLAND_DISPLAY$DISPLAY\" ]; then yad --info --title='Fust OS Updater' --text='Bazzite OS, Flatpak, and ujust updates completed!' 2>/dev/null || true; fi");
+        }
+    }
+}
+
+fn check_updates() {
+    println("=== Fust OS Update Check (Bazzite / Fedora Atomic) ===");
+    if access("/usr/bin/bootc", 1) == 0 {
+        println("[bootc] Checking image updates...");
+        system("bootc upgrade --check 2>/dev/null || true");
+    } else if access("/usr/bin/rpm-ostree", 1) == 0 {
+        println("[rpm-ostree] Checking image updates...");
+        system("rpm-ostree upgrade --check 2>/dev/null || true");
+    } else {
+        println("[fust-update] bootc / rpm-ostree not found on host.");
+    }
+
+    if access("/usr/bin/flatpak", 1) == 0 {
+        println("[flatpak] Checking Flatpak updates...");
+        system("flatpak remote-ls --updates 2>/dev/null || true");
+    }
+}
+
+fn run_full_update(gui_mode: bool) {
+    println("==================================================");
+    println("   Fust OS Unified System Updater (Bazzite)       ");
+    println("==================================================");
+
+    let mut os_rc: i32 = 0;
+    println("[1/3] Updating Bazzite / Fedora Atomic OS image...");
+    if access("/usr/bin/bootc", 1) == 0 {
+        os_rc = system("sudo bootc upgrade");
+    } else if access("/usr/bin/rpm-ostree", 1) == 0 {
+        os_rc = system("rpm-ostree upgrade");
+    } else {
+        println("[fust-update] Warning: neither bootc nor rpm-ostree found, skipping OS image upgrade.");
+    }
+
+    if os_rc != 0 {
+        println("[fust-update] Error: OS image upgrade failed (code", os_rc, ").");
+        notify_yad("error");
+    } else {
+        println("[2/3] Updating Flatpak applications...");
+        if access("/usr/bin/flatpak", 1) == 0 {
+            let fp_rc = system("flatpak update -y");
+            if fp_rc != 0 {
+                println("[fust-update] Warning: flatpak update returned code", fp_rc);
+            }
+        } else {
+            println("[fust-update] flatpak not installed, skipping.");
+        }
+
+        println("[3/3] Running ujust update (Bazzite recipes)...");
+        if access("/usr/bin/ujust", 1) == 0 {
+            let uj_rc = system("ujust update");
+            if uj_rc != 0 {
+                println("[fust-update] Warning: ujust update returned code", uj_rc);
+            }
+        } else {
+            println("[fust-update] ujust not installed, skipping.");
+        }
+
+        system("sudo mkdir -p /etc/fust-os && date -Iseconds | sudo tee /etc/fust-os/last-update >/dev/null 2>&1 || true");
+        println("[fust-update] Unified System Update completed successfully!");
+        if gui_mode {
+            notify_yad("info");
+        } else {
+            notify_yad("info");
+        }
+    }
+}
+
+fn main() {
+    let nargs = arg_count();
+    let mut show_help = false;
+    let mut check_only = false;
+    let mut gui_mode = false;
+
+    if nargs >= 2 {
+        let a1 = arg_get(1);
+        if a1.eq("--help") || a1.eq("-h") {
+            show_help = true;
+        } else if a1.eq("--check") {
+            check_only = true;
+        } else if a1.eq("--gui") {
+            gui_mode = true;
+        }
+        a1.free();
+    }
+
+    if show_help {
+        println("Usage: fust-update [--check] [--gui]");
+    } else if check_only {
+        check_updates();
+    } else {
+        run_full_update(gui_mode);
+    }
+}

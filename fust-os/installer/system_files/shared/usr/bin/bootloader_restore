@@ -1,0 +1,156 @@
+#!/usr/bin/env -S /usr/bin/pkexec --keep-cwd /usr/bin/bash
+
+set -o pipefail
+if [[ $DEBUG -eq 1 ]]; then
+    set -x
+fi
+exec > >(tee -a /tmp/bootloader_restore.log) 2>&1
+echo >&2 "### START LOG $(date -u) ###"
+
+######################################################
+
+yad() {
+    command run0 --user="$PKEXEC_UID" -- command yad \
+        --title="$_APP_NAME" \
+        --separator=$'\n' \
+        --timeout=0 \
+        "$@"
+}
+
+info() {
+    echo >&2 "INFO [${0##*/}:${BASH_LINENO[0]}]: $*"
+}
+
+error() {
+    echo >&2 "ERROR [${0##*/}:${BASH_LINENO[0]}]: $*"
+}
+
+die() {
+    error "$*"
+    exit 1
+}
+
+die_gui() {
+    yad --title="Error" --text="$(error "$*" 2>&1)" --button="OK:0"
+    die "$*"
+}
+
+######################################################
+
+if [[ $PKEXEC_UID -eq 0 ]]; then
+    die "You must not execute this script as root."
+fi
+
+_APP_NAME="Bazzite Bootloader Restoring Tool"
+DRY_RUN=${DRY_RUN:-0}
+MNT=/tmp/mnt
+trap 'umount --recursive $MNT/boot 2>/dev/null' EXIT
+
+DISK_PATH=$(
+    lsblk -d -n -o NAME,SIZE,MODEL | while read -r name size model; do
+        echo "$name"
+        echo "$size"
+        echo "$model"
+    done | yad --list --no-buttons \
+        --text="Double-click the disk where you installed Bazzite:" --width=500 --height=300 \
+        --column="Device" \
+        --column="Size" \
+        --column="Model" \
+        --print-column=1
+) || {
+    info "User cancelled during disk selection"
+    exit 0
+}
+: "${DISK_PATH:?}"
+DISK_PATH=/dev/${DISK_PATH}
+
+efi_dev=$(systemd-repart --json=short "$DISK_PATH" 2>/dev/null |
+    jq -r '.[] | select(.type == "esp").node')
+[[ -n ${efi_dev} ]] || {
+    yad --text="The EFI system partition on $DISK_PATH is not found, but it *might* be recoverable. Proceed?" || {
+        info "User cancelled during ESP recreation confirmation"
+        die_gui "EFI partition not found and recreation is not confirmed. No change has been performed on disk.";
+    }
+    # `parted rescue` should generally work if the ESP is only removed from the table and not wiped.
+    # The UUID is usually retained, so no changes to fstab needed.
+    yad --text="Attempting a direct partition recovery. Type 'y' and press enter in terminal window, when the prompt shows up." --button="OK:0"
+    run0 --user="$PKEXEC_UID" -- \
+        xdg-terminal-exec --title="$_APP_NAME - Restoring EFI system partition" -- \
+        # Parted doesn't really have a way to track whether the rescue is successful, so we
+        # trach the number of existing partitions instead.
+        PRE_COUNT=$(systemd-repart --json=short "$DISK_PATH" 2>/dev/null | jq -r 'length')
+        # In most configurations I have seen, the ESP starts at 1049kB and ends at 630MB.
+        # `rescue` knows to search near the given spots, so a bit of leeway to account for
+        # possible hardware-specific quirks in storage is fine.
+        # 0 and 630MB works in my testing.
+        parted "$DISK_PATH" rescue 0 630MB
+        # Refresh.
+        partprobe
+
+        POST_COUNT=$(systemd-repart --json=short "$DISK_PATH" 2>/dev/null | jq -r 'length')
+        [[ "$PRE_COUNT" = "$POST_COUNT" ]] && {
+            error "'parted rescue' on the ESP is unsuccessful"
+            die_gui "Parted is unable to recreate the ESP."
+            # TODO: Maybe create a new ESP if recreation fails.
+        }
+
+        # Rescue only recognizes the ESP as a generic FAT32 partition, so we manually apply
+        # the correct tags. 'esp' seems to trigger the partition type change as well.
+        efi_dev=$(lsblk -J -p -f -o NAME,FSTYPE "$DISK_PATH" 2>/dev/null |
+            jq -r '.blockdevices[0].children[] | select(.fstype == "vfat") | .name')
+        esp_index=$(systemd-repart --json=short "$DISK_PATH" 2>/dev/null |
+            jq -r ".[] | select(.node == \"${efi_dev}\").partno")
+        parted "$DISK_PATH" set $((esp_index+1)) boot on
+        parted "$DISK_PATH" set $((esp_index+1)) esp on
+        parted "$DISK_PATH" set $((esp_index+1)) msftdata off
+
+    info "ESP $efi_dev recreated from 'parted rescue', proceeding"
+}
+
+xboot_dev=$(
+    lsblk -J -p -f -o NAME,LABEL,SIZE,FSTYPE "$DISK_PATH" 2>/dev/null |
+        jq -r '.blockdevices[0].children[] | select(.fstype == "ext4") | "\(.name)
+\(.label // "")
+\(.size)"' |
+        yad --list --no-buttons \
+            --text="Double-click the XBOOT partition:" --width=500 --height=300 \
+            --column="Device" \
+            --column="Label" \
+            --column="Size" \
+            --print-column=1
+) || {
+    info "User cancelled during XBOOT partition selection"
+    exit 0
+}
+[[ -n "${xboot_dev}" ]] || die_gui "You must select an XBOOT partition."
+
+yad --text="This will restore the boot in the device $DISK_PATH, using $xboot_dev as the XBOOT partition. Proceed?" || {
+    info "User cancelled during restoration confirmation"
+    exit 0
+}
+
+mount --mkdir "$xboot_dev" "$MNT"/boot || die "Failed to mount XBOOT partition"
+mount --mkdir "$efi_dev" "$MNT"/boot/efi || die "Failed to mount EFI partition"
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    info "Script was executed with ${DRY_RUN@A}, skipping bootloader restoration..."
+    yad --text="Script was executed with ${DRY_RUN@A}, skipping bootloader restoration...." --button="OK:0"
+else
+    if [[ -f $MNT/boot/bootupd-state.json ]]; then
+        rm -vf $MNT/boot/bootupd-state.json &&
+            info "Removed existing bootupd-state.json"
+    fi
+    run0 --user="$PKEXEC_UID" -- \
+        xdg-terminal-exec --title="$_APP_NAME - Restoring bootloader" -- \
+        pkexec bash -c 'bootupctl backend install \
+            -vvvv \
+            --auto \
+            --write-uuid \
+            --update-firmware \
+            --device "$1" "$2"
+            rc=$?
+            read -rp "Press Enter to close this window..."
+            exit $rc' bootloader_restore "$DISK_PATH" "$MNT" &&
+        info "Bootloader restored successfully." &&
+        yad --text "Bootloader restored successfully." --button="OK:0"
+fi

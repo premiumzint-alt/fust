@@ -1,0 +1,415 @@
+// Fust ujust-picker — replaces Rust bazzite-ujust-picker (/usr/bin/ujust-picker)
+// Parses /usr/share/ublue-os/just/*.just and ~/.justfile using fs_list_dir/fs_read,
+// supports --help, --list, <recipe>, and interactive wofi/terminal selection.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn exit(code: i32);
+
+fn ends_with(s_raw: str, suffix: str) -> bool {
+    let s = String::from(s_raw);
+    let suf = String::from(suffix);
+    let slen = s.len();
+    let suflen = suf.len();
+    let mut ok = false;
+    if slen >= suflen {
+        let tail = s.slice(slen - suflen, slen);
+        ok = tail.eq(suffix);
+        tail.free();
+    }
+    suf.free();
+    s.free();
+    ok
+}
+
+fn contains_str(s_raw: str, needle: str) -> bool {
+    let s = String::from(s_raw);
+    let n = String::from(needle);
+    let nlen = n.len();
+    let slen = s.len();
+    n.free();
+    let mut found = false;
+    if nlen == 0 {
+        found = true;
+    } else if nlen <= slen {
+        let limit = slen - nlen + 1;
+        for i in 0..limit {
+            if !found {
+                let sub = s.slice(i, i + nlen);
+                if sub.eq(needle) {
+                    found = true;
+                }
+                sub.free();
+            }
+        }
+    }
+    s.free();
+    found
+}
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut res = -1;
+    for i in 0..slen {
+        if res < 0 {
+            let c = s.slice(i, i + 1);
+            if c.eq(ch) {
+                res = i;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    res
+}
+
+fn trim_line(line_raw: str) -> String {
+    let line = String::from(line_raw);
+    let slen = line.len();
+    let mut start = 0;
+    while start < slen {
+        let c = line.slice(start, start + 1);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        start = start + 1;
+    }
+    let mut end = slen;
+    while end > start {
+        let c = line.slice(end - 1, end);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        end = end - 1;
+    }
+    let out = line.slice(start, end);
+    line.free();
+    out
+}
+
+fn parse_recipe_name(line_raw: str) -> String {
+    let line = String::from(line_raw);
+    let mut out = String::new();
+    let skip = line.len() == 0
+        || line.starts_with(" ")
+        || line.starts_with("\t")
+        || line.starts_with("#")
+        || line.starts_with("[")
+        || line.starts_with("alias ")
+        || line.starts_with("export ")
+        || line.starts_with("set ")
+        || line.starts_with("import ")
+        || line.starts_with("mod ")
+        || contains_str(line.as_str(), ":=");
+
+    if !skip {
+        let colon = find_char(line.as_str(), ":");
+        if colon > 0 {
+            let head = line.slice(0, colon);
+            let trimmed = trim_line(head.as_str());
+            head.free();
+            let sp = find_char(trimmed.as_str(), " ");
+            if sp > 0 {
+                let part = trimmed.slice(0, sp);
+                out.push_str(part.as_str());
+                part.free();
+            } else {
+                out.push_str(trimmed.as_str());
+            }
+            trimmed.free();
+        }
+    }
+    line.free();
+    out
+}
+
+fn has_recipe(recipes_raw: str, name: str) -> bool {
+    let recipes = String::from(recipes_raw);
+    let rlen = recipes.len();
+    let mut pos = 0;
+    let mut found = false;
+    while pos < rlen && !found {
+        let rest = recipes.slice(pos, rlen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = rlen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let entry = recipes.slice(pos, line_end);
+        if entry.eq(name) {
+            found = true;
+        }
+        entry.free();
+        pos = line_end + 1;
+    }
+    recipes.free();
+    found
+}
+
+fn collect_recipes_from_file(path: str, existing: str) -> String {
+    let mut recipes = String::from(existing);
+    let content = fs_read(path);
+    let clen = content.len();
+    let mut pos = 0;
+    while pos < clen {
+        let rest = content.slice(pos, clen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = clen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let raw_line = content.slice(pos, line_end);
+        let rlen = raw_line.len();
+        let mut clean_line = String::new();
+        if rlen > 0 {
+            let last = raw_line.slice(rlen - 1, rlen);
+            if last.eq("\r") {
+                clean_line = raw_line.slice(0, rlen - 1);
+            } else {
+                clean_line = raw_line.slice(0, rlen);
+            }
+            last.free();
+        }
+        raw_line.free();
+        let name = parse_recipe_name(clean_line.as_str());
+        clean_line.free();
+        if name.len() > 0 {
+            if !has_recipe(recipes.as_str(), name.as_str()) {
+                recipes.push_str(name.as_str());
+                recipes.push_str("\n");
+            }
+        }
+        name.free();
+        pos = line_end + 1;
+    }
+    content.free();
+    recipes
+}
+
+fn collect_all_recipes() -> String {
+    let mut recipes = String::new();
+    let just_dir = "/usr/share/ublue-os/just";
+    let entries = fs_list_dir(just_dir);
+    let elen = entries.len();
+    let mut pos = 0;
+    while pos < elen {
+        let rest = entries.slice(pos, elen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = elen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let fname = entries.slice(pos, line_end);
+        if ends_with(fname.as_str(), ".just") {
+            let mut full_path = String::from(just_dir);
+            full_path.push_str("/");
+            full_path.push_str(fname.as_str());
+            let next = collect_recipes_from_file(full_path.as_str(), recipes.as_str());
+            recipes.free();
+            recipes = next;
+            full_path.free();
+        }
+        fname.free();
+        pos = line_end + 1;
+    }
+    entries.free();
+
+    let home = env_get("HOME");
+    if home.len() > 0 {
+        let mut user_just = String::from(home.as_str());
+        user_just.push_str("/.justfile");
+        let next = collect_recipes_from_file(user_just.as_str(), recipes.as_str());
+        recipes.free();
+        recipes = next;
+        user_just.free();
+    }
+    home.free();
+    recipes
+}
+
+fn run_ujust(recipe: str) -> i32 {
+    let mut cmd = String::from("ujust ");
+    cmd.push_str(recipe);
+    let rc = exec_status(cmd.as_str());
+    cmd.free();
+    rc
+}
+
+fn print_help() {
+    println("ujust-picker (Fust replacement for bazzite-ujust-picker)");
+    println("Usage:");
+    println("  ujust-picker              Interactive recipe picker (wofi on Wayland, terminal menu otherwise)");
+    println("  ujust-picker --list       List discovered ujust recipes");
+    println("  ujust-picker --help       Show this help message");
+    println("  ujust-picker <recipe>     Run `ujust <recipe>` directly");
+}
+
+fn count_recipes(recipes_raw: str) -> i64 {
+    let recipes = String::from(recipes_raw);
+    let rlen = recipes.len();
+    let mut count = 0;
+    let mut pos = 0;
+    while pos < rlen {
+        let rest = recipes.slice(pos, rlen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = rlen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        if line_end > pos {
+            count = count + 1;
+        }
+        pos = line_end + 1;
+    }
+    recipes.free();
+    count
+}
+
+fn get_recipe_at(recipes_raw: str, target_idx: i64) -> String {
+    let recipes = String::from(recipes_raw);
+    let rlen = recipes.len();
+    let mut idx = 0;
+    let mut pos = 0;
+    let mut out = String::new();
+    let mut found = false;
+    while pos < rlen && !found {
+        let rest = recipes.slice(pos, rlen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = rlen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        if line_end > pos {
+            if idx == target_idx {
+                let slice_out = recipes.slice(pos, line_end);
+                out.push_str(slice_out.as_str());
+                slice_out.free();
+                found = true;
+            }
+            idx = idx + 1;
+        }
+        pos = line_end + 1;
+    }
+    recipes.free();
+    out
+}
+
+fn parse_positive_int(s_raw: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut val = 0;
+    let mut bad = slen == 0;
+    for i in 0..slen {
+        if !bad {
+            let c = s.slice(i, i + 1);
+            let mut d = -1;
+            if c.eq("0") { d = 0; }
+            else if c.eq("1") { d = 1; }
+            else if c.eq("2") { d = 2; }
+            else if c.eq("3") { d = 3; }
+            else if c.eq("4") { d = 4; }
+            else if c.eq("5") { d = 5; }
+            else if c.eq("6") { d = 6; }
+            else if c.eq("7") { d = 7; }
+            else if c.eq("8") { d = 8; }
+            else if c.eq("9") { d = 9; }
+            c.free();
+            if d < 0 {
+                bad = true;
+            } else {
+                val = val * 10 + d;
+            }
+        }
+    }
+    s.free();
+    if bad {
+        return -1;
+    }
+    val
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs >= 2 {
+        let a1 = arg_get(1);
+        let mut rc: i32 = 0;
+        if a1.eq("--help") || a1.eq("-h") {
+            print_help();
+        } else if a1.eq("--list") || a1.eq("-l") {
+            let recipes = collect_all_recipes();
+            if recipes.len() == 0 {
+                println("No ujust recipes found in /usr/share/ublue-os/just/*.just or ~/.justfile");
+            } else {
+                print(recipes.as_str());
+            }
+            recipes.free();
+        } else {
+            rc = run_ujust(a1.as_str());
+        }
+        a1.free();
+        exit(rc);
+    }
+
+    let recipes = collect_all_recipes();
+    let total = count_recipes(recipes.as_str());
+    let mut rc: i32 = 0;
+    if total == 0 {
+        eprintln("ujust-picker: no recipes found in /usr/share/ublue-os/just/*.just or ~/.justfile");
+        rc = 1;
+    } else {
+        let wayland = env_get("WAYLAND_DISPLAY");
+        let use_wofi = wayland.len() > 0 && access("/usr/bin/wofi", 1) == 0;
+        wayland.free();
+
+        if use_wofi {
+            let list_tmp = "/tmp/.fust-ujust-picker-list";
+            let out_tmp = "/tmp/.fust-ujust-picker-choice";
+            fs_write(list_tmp, recipes.as_str());
+            let rc_wofi = exec_status("wofi --dmenu --prompt 'ujust recipe:' < /tmp/.fust-ujust-picker-list > /tmp/.fust-ujust-picker-choice");
+            let raw_choice = fs_read(out_tmp);
+            let choice = trim_line(raw_choice.as_str());
+            raw_choice.free();
+            exec_status("rm -f /tmp/.fust-ujust-picker-list /tmp/.fust-ujust-picker-choice");
+            if rc_wofi == 0 && choice.len() > 0 {
+                rc = run_ujust(choice.as_str());
+            }
+            choice.free();
+        } else {
+            println("=== Bazzite ujust-picker ===");
+            for i in 0..total {
+                let r = get_recipe_at(recipes.as_str(), i);
+                println(" ", i + 1, ")", r.as_str());
+                r.free();
+            }
+            print("Select recipe number or name (q to quit): ");
+            let input = read_line();
+            let trimmed = trim_line(input.as_str());
+            input.free();
+            if trimmed.len() > 0 && !trimmed.eq("q") && !trimmed.eq("quit") {
+                let num = parse_positive_int(trimmed.as_str());
+                let mut selected = String::new();
+                if num >= 1 && num <= total {
+                    selected = get_recipe_at(recipes.as_str(), num - 1);
+                } else {
+                    selected = trimmed.slice(0, trimmed.len());
+                }
+                if selected.len() > 0 {
+                    rc = run_ujust(selected.as_str());
+                }
+                selected.free();
+            }
+            trimmed.free();
+        }
+    }
+    recipes.free();
+    exit(rc);
+}
