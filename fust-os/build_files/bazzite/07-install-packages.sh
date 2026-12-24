@@ -84,14 +84,6 @@ dnf5 -y install \
     glow \
     gum \
     vim \
-    sway \
-    waybar \
-    wofi \
-    mako \
-    swaylock \
-    alacritty \
-    python3-gobject \
-    gtk-layer-shell \
     gcc \
     glibc-devel \
     cockpit-networkmanager \

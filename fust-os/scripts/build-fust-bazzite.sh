@@ -23,7 +23,7 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --compile-only   Compile target/release/fust and all 10 .ft binaries,
+  --compile-only   Compile target/release/fust and all 4 .ft binaries,
                    then stage fust-bin/ for Containerfile (default)
   --build          Compile/stage binaries and run podman build
   --iso            Compile/stage, run podman build, and generate bootc ISO
@@ -74,19 +74,13 @@ chmod +x "${BUILD_BIN_DIR}/fust"
 
 # Map each .ft source file to its installed binary name.
 declare -A FT_TARGETS=(
-    ["fust-wm.ft"]="fust-wm"
-    ["fust-shell.ft"]="fust-shell"
-    ["fust-launch.ft"]="fust-launch"
-    ["fust-settings.ft"]="fust-settings"
-    ["fust-oobe.ft"]="fust-oobe"
-    ["fust-update.ft"]="fust-update"
     ["fust-ujust-picker.ft"]="ujust-picker"
     ["fust-edit.ft"]="fust-edit"
     ["fust-just.ft"]="fust-just"
     ["fust-cli-tools.ft"]="fust-cli"
 )
 
-echo "==> Compiling 10 Fust OS binaries..."
+echo "==> Compiling 4 Fust OS binaries..."
 for src_name in "${!FT_TARGETS[@]}"; do
     out_name="${FT_TARGETS[${src_name}]}"
     src_path="${FUST_SRC_DIR}/${src_name}"

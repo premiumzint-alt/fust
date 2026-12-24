@@ -88,7 +88,6 @@ RUN --mount=type=cache,dst=/var/cache \
     --mount=type=bind,src=steam_bootstrap,dst=/tmp/steam-bootstrap \
     --mount=type=bind,from=system_files,source=/,target=/tmp/system_files \
     --mount=type=bind,src=fust-bin,dst=/ctx/fust-bin,relabel=shared \
-    --mount=type=bind,src=fust-de,dst=/ctx/fust-de,relabel=shared \
     --mount=type=tmpfs,dst=/tmp \
     --mount=type=secret,id=GITHUB_TOKEN \
     /ctx/build.sh
