@@ -26,14 +26,6 @@ fn main() {
         system("pgrep -x pipewire >/dev/null || (pipewire &)");
     }
 
-    // First-boot OOBE check
-    if access("/etc/fust-os/.oobe-done", 0) != 0 {
-        println("[fust-wm] First boot detected. Launching Fust OOBE Wizard...");
-        if access("/usr/local/bin/fust-oobe", 1) == 0 {
-            system("/usr/local/bin/fust-oobe");
-        }
-    }
-
     // Launch hardware-accelerated Wayland compositor (sway/labwc) or Fust Shell
     if access("/usr/bin/sway", 1) == 0 {
         println("[fust-wm] Starting Wayland compositor (sway + fust-shell)...");
