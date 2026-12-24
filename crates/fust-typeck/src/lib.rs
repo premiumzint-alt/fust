@@ -1802,7 +1802,7 @@ impl TypeChecker {
                 type_args,
                 args,
             } => {
-                if callee == "println" || callee == "print" {
+                if callee == "println" || callee == "print" || callee == "eprintln" || callee == "eprint" {
                     for a in args {
                         if let ExprKind::Ident(name) = &a.kind {
                             if let Some(v) = self.lookup_var(name).cloned() {
@@ -1862,6 +1862,28 @@ impl TypeChecker {
                         ));
                     }
                     return Type::FustString;
+                }
+                if callee == "env_get" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`env_get` expects 1 argument (name), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::FustString;
+                }
+                if callee == "exec_status" {
+                    if args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            format!("`exec_status` expects 1 argument (cmd), found {}", args.len()),
+                            expr.span,
+                        ));
+                    } else {
+                        self.check_expr(&args[0], Some(&Type::Str));
+                    }
+                    return Type::I32;
                 }
                 if callee == "arg_count" {
                     if !args.is_empty() {
@@ -2314,9 +2336,37 @@ impl TypeChecker {
                         cond.span,
                     ));
                 }
+                let pre_moved: Vec<Vec<(String, bool)>> = self
+                    .scopes
+                    .iter()
+                    .map(|s| s.iter().map(|(k, v)| (k.clone(), v.moved)).collect())
+                    .collect();
                 let tty = self.check_block(then_branch, expected);
                 if let Some(eb) = else_branch {
+                    let then_moved: Vec<Vec<(String, bool)>> = self
+                        .scopes
+                        .iter()
+                        .map(|s| s.iter().map(|(k, v)| (k.clone(), v.moved)).collect())
+                        .collect();
+                    for (si, snap) in pre_moved.iter().enumerate() {
+                        if let Some(scope) = self.scopes.get_mut(si) {
+                            for (k, was_moved) in snap {
+                                if let Some(v) = scope.get_mut(k) {
+                                    v.moved = *was_moved;
+                                }
+                            }
+                        }
+                    }
                     let ety = self.check_block(eb, expected);
+                    for (si, snap) in then_moved.iter().enumerate() {
+                        if let Some(scope) = self.scopes.get_mut(si) {
+                            for (k, moved_in_then) in snap {
+                                if let Some(v) = scope.get_mut(k) {
+                                    v.moved = *moved_in_then && v.moved;
+                                }
+                            }
+                        }
+                    }
                     if tty != Type::Unknown && ety != Type::Unknown && tty != ety {
                         self.errors.push(Diagnostic::error(
                             format!(

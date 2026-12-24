@@ -414,6 +414,15 @@ impl<'a> Codegen<'a> {
                  while (n > 0 && (tmp[n - 1] == '\\n' || tmp[n - 1] == '\\r')) { tmp[--n] = '\\0'; }\n\
                  return fust_string_from(tmp);\n\
              }\n\
+             static inline FustString fust_env_get(const char* name) {\n\
+                 const char* v = (name && *name) ? getenv(name) : NULL;\n\
+                 return v ? fust_string_from(v) : fust_string_new();\n\
+             }\n\
+             static inline int32_t fust_exec_status(const char* cmd) {\n\
+                 if (!cmd || !*cmd) return 0;\n\
+                 int rc = system(cmd);\n\
+                 return (rc == -1) ? -1 : ((rc >> 8) & 0xff);\n\
+             }\n\
              extern int waitpid(int pid, int* status, int options);\n\
              static inline int32_t fust_exec_line(const char* line) {\n\
                  if (!line || !*line) return 0;\n\
@@ -1212,6 +1221,14 @@ impl<'a> Codegen<'a> {
         for item in &program.items {
             match item {
                 Item::ExternFn(ef) => {
+                    if matches!(
+                        ef.name.as_str(),
+                        "read" | "write" | "close" | "lseek" | "getenv" | "system" | "exit"
+                            | "remove" | "rename" | "strcmp" | "strlen" | "strcpy"
+                            | "fopen" | "fclose" | "fread" | "fwrite" | "fputs" | "fgets"
+                    ) {
+                        continue;
+                    }
                     let ret_ty = ef
                         .ret_ty
                         .as_ref()
@@ -1935,8 +1952,9 @@ impl<'a> Codegen<'a> {
                 type_args,
                 args,
             } => {
-                if callee == "println" || callee == "print" {
-                    self.emit_print(callee == "println", args, level);
+                if callee == "println" || callee == "print" || callee == "eprintln" || callee == "eprint" {
+                    let stream = if callee.starts_with('e') { "stderr" } else { "stdout" };
+                    self.emit_print_stream(callee == "println" || callee == "eprintln", stream, args, level);
                     return String::new();
                 }
                 if callee == "fs_write" {
@@ -1954,6 +1972,14 @@ impl<'a> Codegen<'a> {
                 }
                 if callee == "read_line" {
                     return "fust_read_line()".to_string();
+                }
+                if callee == "env_get" {
+                    let name = self.emit_expr(&args[0], level);
+                    return format!("fust_env_get({name})");
+                }
+                if callee == "exec_status" {
+                    let cmd = self.emit_expr(&args[0], level);
+                    return format!("fust_exec_status({cmd})");
                 }
                 if callee == "arg_count" {
                     return "fust_arg_count()".to_string();
@@ -2406,49 +2432,49 @@ impl<'a> Codegen<'a> {
         self.pop_scope();
     }
 
-    fn emit_print(&mut self, newline: bool, args: &[Expr], level: usize) {
+    fn emit_print_stream(&mut self, newline: bool, stream: &str, args: &[Expr], level: usize) {
         if args.is_empty() {
             if newline {
                 self.indent(level);
-                self.out.push_str("putchar('\\n');\n");
+                let _ = writeln!(self.out, "fputc('\\n', {stream});");
             }
             return;
         }
         for (idx, a) in args.iter().enumerate() {
             if idx > 0 {
                 self.indent(level);
-                self.out.push_str("putchar(' ');\n");
+                let _ = writeln!(self.out, "fputc(' ', {stream});");
             }
             let ty = self.expr_type(a.span, a);
             let ac = self.emit_expr(a, level);
             self.indent(level);
             match ty {
                 Type::Str => {
-                    let _ = writeln!(self.out, "fputs({ac}, stdout);");
+                    let _ = writeln!(self.out, "fputs({ac}, {stream});");
                 }
                 Type::FustString => {
-                    let _ = writeln!(self.out, "fputs({ac}.data, stdout);");
+                    let _ = writeln!(self.out, "fputs({ac}.data, {stream});");
                 }
                 Type::I64 | Type::I32 => {
-                    let _ = writeln!(self.out, "printf(\"%\" PRId64, (int64_t)({ac}));");
+                    let _ = writeln!(self.out, "fprintf({stream}, \"%\" PRId64, (int64_t)({ac}));");
                 }
                 Type::U64 | Type::U32 => {
-                    let _ = writeln!(self.out, "printf(\"%\" PRIu64, (uint64_t)({ac}));");
+                    let _ = writeln!(self.out, "fprintf({stream}, \"%\" PRIu64, (uint64_t)({ac}));");
                 }
                 Type::F64 | Type::F32 => {
-                    let _ = writeln!(self.out, "printf(\"%g\", (double)({ac}));");
+                    let _ = writeln!(self.out, "fprintf({stream}, \"%g\", (double)({ac}));");
                 }
                 Type::Bool => {
-                    let _ = writeln!(self.out, "fputs(({ac}) ? \"true\" : \"false\", stdout);");
+                    let _ = writeln!(self.out, "fputs(({ac}) ? \"true\" : \"false\", {stream});");
                 }
                 _ => {
-                    let _ = writeln!(self.out, "fputs(\"<value>\", stdout);");
+                    let _ = writeln!(self.out, "fputs(\"<value>\", {stream});");
                 }
             }
         }
         if newline {
             self.indent(level);
-            self.out.push_str("putchar('\\n');\n");
+            let _ = writeln!(self.out, "fputc('\\n', {stream});");
         }
     }
 
@@ -2501,8 +2527,14 @@ impl<'a> Codegen<'a> {
                 Type::Unit
             }
             ExprKind::Call { callee, .. } => {
-                if callee == "println" || callee == "print" {
+                if callee == "println" || callee == "print" || callee == "eprintln" || callee == "eprint" {
                     Type::Unit
+                } else if callee == "env_get" || callee == "fs_read" || callee == "fs_list_dir" || callee == "read_line" {
+                    Type::FustString
+                } else if callee == "exec_status" || callee == "arg_count" {
+                    Type::I32
+                } else if callee == "fs_write" {
+                    Type::Bool
                 } else {
                     self.checked
                         .functions
