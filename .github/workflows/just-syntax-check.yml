@@ -1,0 +1,15 @@
+name: Just Syntax Check
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  just-syntax-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v2
+      - name: Check Justfile syntax
+        working-directory: fust-os
+        run: just --unstable --fmt --check -f Justfile || just --unstable --list -f Justfile >/dev/null

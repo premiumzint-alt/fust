@@ -1,0 +1,818 @@
+// Fust fust-scx-loader — sched_ext scheduler loader daemon (/usr/bin/fust-scx-loader)
+// Drop-in replacement for scx_loader process supervision:
+//   - Reads /etc/scx_loader.toml (or $SCX_CONFIG_FILE) for default_sched / default_mode
+//   - Discovers scx_* binaries in /usr/bin (or $SCX_BIN_DIR)
+//   - Manages active scheduler child process via start/switch/stop/restart
+//   - Communicates with fust-scxctl via $SCX_STATE_DIR (default /run/scx-loader)
+//
+// Note: D-Bus interface (org.scx.Loader) is not yet implemented (no Fust sd-bus/libdbus bindings).
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn exit(code: i32);
+extern "C" fn getpid() -> i32;
+extern "C" fn kill(pid: i32, sig: i32) -> i32;
+extern "C" fn usleep(usec: u32) -> i32;
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut res: i64 = -1;
+    for i in 0..slen {
+        if res < 0 {
+            let c = s.slice(i, i + 1);
+            if c.eq(ch) {
+                res = i;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    res
+}
+
+fn trim_ws(raw: str) -> String {
+    let s = String::from(raw);
+    let slen = s.len();
+    let mut start: i64 = 0;
+    while start < slen {
+        let c = s.slice(start, start + 1);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        start = start + 1;
+    }
+    let mut end: i64 = slen;
+    while end > start {
+        let c = s.slice(end - 1, end);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        end = end - 1;
+    }
+    let out = s.slice(start, end);
+    s.free();
+    out
+}
+
+fn strip_quotes(raw: str) -> String {
+    let t = trim_ws(raw);
+    let tlen = t.len();
+    let mut out = String::new();
+    if tlen >= 2 {
+        let first = t.slice(0, 1);
+        let last = t.slice(tlen - 1, tlen);
+        if (first.eq("\"") && last.eq("\"")) || (first.eq("'") && last.eq("'")) {
+            let inner = t.slice(1, tlen - 1);
+            out.push_str(inner.as_str());
+            inner.free();
+        } else {
+            out.push_str(t.as_str());
+        }
+        first.free();
+        last.free();
+    } else {
+        out.push_str(t.as_str());
+    }
+    t.free();
+    out
+}
+
+fn to_lower_str(raw: str) -> String {
+    let s = String::from(raw);
+    let slen = s.len();
+    let mut out = String::new();
+    for i in 0..slen {
+        let c = s.slice(i, i + 1);
+        if c.eq("A") { out.push_str("a"); }
+        else if c.eq("B") { out.push_str("b"); }
+        else if c.eq("C") { out.push_str("c"); }
+        else if c.eq("D") { out.push_str("d"); }
+        else if c.eq("E") { out.push_str("e"); }
+        else if c.eq("F") { out.push_str("f"); }
+        else if c.eq("G") { out.push_str("g"); }
+        else if c.eq("H") { out.push_str("h"); }
+        else if c.eq("I") { out.push_str("i"); }
+        else if c.eq("J") { out.push_str("j"); }
+        else if c.eq("K") { out.push_str("k"); }
+        else if c.eq("L") { out.push_str("l"); }
+        else if c.eq("M") { out.push_str("m"); }
+        else if c.eq("N") { out.push_str("n"); }
+        else if c.eq("O") { out.push_str("o"); }
+        else if c.eq("P") { out.push_str("p"); }
+        else if c.eq("Q") { out.push_str("q"); }
+        else if c.eq("R") { out.push_str("r"); }
+        else if c.eq("S") { out.push_str("s"); }
+        else if c.eq("T") { out.push_str("t"); }
+        else if c.eq("U") { out.push_str("u"); }
+        else if c.eq("V") { out.push_str("v"); }
+        else if c.eq("W") { out.push_str("w"); }
+        else if c.eq("X") { out.push_str("x"); }
+        else if c.eq("Y") { out.push_str("y"); }
+        else if c.eq("Z") { out.push_str("z"); }
+        else { out.push_str(c.as_str()); }
+        c.free();
+    }
+    s.free();
+    out
+}
+
+fn is_valid_mode(mode_raw: str) -> bool {
+    let m = to_lower_str(mode_raw);
+    let ok = m.eq("auto") || m.eq("gaming") || m.eq("powersave") || m.eq("lowlatency") || m.eq("server");
+    m.free();
+    ok
+}
+
+fn format_mode_title(mode_raw: str) -> String {
+    let m = to_lower_str(mode_raw);
+    let mut out = String::new();
+    if m.eq("auto") { out.push_str("Auto"); }
+    else if m.eq("gaming") { out.push_str("Gaming"); }
+    else if m.eq("powersave") { out.push_str("PowerSave"); }
+    else if m.eq("lowlatency") { out.push_str("LowLatency"); }
+    else if m.eq("server") { out.push_str("Server"); }
+    else { out.push_str(mode_raw); }
+    m.free();
+    out
+}
+
+fn is_char_allowed(ch: str) -> bool {
+    let alpha = String::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+    let alen = alpha.len();
+    let mut found = false;
+    for i in 0..alen {
+        if !found {
+            let sub = alpha.slice(i, i + 1);
+            if sub.eq(ch) {
+                found = true;
+            }
+            sub.free();
+        }
+    }
+    alpha.free();
+    found
+}
+
+fn is_safe_sched_name(name_raw: str) -> bool {
+    let s = String::from(name_raw);
+    let slen = s.len();
+    let mut ok = slen > 4 && s.starts_with("scx_");
+    if ok {
+        for i in 0..slen {
+            let c = s.slice(i, i + 1);
+            if !is_char_allowed(c.as_str()) {
+                ok = false;
+            }
+            c.free();
+            if !ok {
+                break;
+            }
+        }
+    }
+    s.free();
+    ok
+}
+
+fn parse_i32_str(raw: str) -> i32 {
+    let t = trim_ws(raw);
+    let tlen = t.len();
+    let mut val: i32 = 0;
+    let mut valid = tlen > 0;
+    for i in 0..tlen {
+        let c = t.slice(i, i + 1);
+        if c.eq("0") { val = val * 10 + 0; }
+        else if c.eq("1") { val = val * 10 + 1; }
+        else if c.eq("2") { val = val * 10 + 2; }
+        else if c.eq("3") { val = val * 10 + 3; }
+        else if c.eq("4") { val = val * 10 + 4; }
+        else if c.eq("5") { val = val * 10 + 5; }
+        else if c.eq("6") { val = val * 10 + 6; }
+        else if c.eq("7") { val = val * 10 + 7; }
+        else if c.eq("8") { val = val * 10 + 8; }
+        else if c.eq("9") { val = val * 10 + 9; }
+        else { valid = false; }
+        c.free();
+    }
+    t.free();
+    if !valid {
+        return -1;
+    }
+    val
+}
+
+fn i32_to_string(n_in: i32) -> String {
+    if n_in == 0 {
+        return String::from("0");
+    }
+    let mut n = n_in;
+    let mut neg = false;
+    if n < 0 {
+        neg = true;
+        n = -n;
+    }
+    let mut rev = String::new();
+    while n > 0 {
+        let d = n % 10;
+        if d == 0 { rev.push_str("0"); }
+        else if d == 1 { rev.push_str("1"); }
+        else if d == 2 { rev.push_str("2"); }
+        else if d == 3 { rev.push_str("3"); }
+        else if d == 4 { rev.push_str("4"); }
+        else if d == 5 { rev.push_str("5"); }
+        else if d == 6 { rev.push_str("6"); }
+        else if d == 7 { rev.push_str("7"); }
+        else if d == 8 { rev.push_str("8"); }
+        else { rev.push_str("9"); }
+        n = n / 10;
+    }
+    let mut out = String::new();
+    if neg {
+        out.push_str("-");
+    }
+    let rlen = rev.len();
+    for i in 0..rlen {
+        let idx = rlen - 1 - i;
+        let ch = rev.slice(idx, idx + 1);
+        out.push_str(ch.as_str());
+        ch.free();
+    }
+    rev.free();
+    out
+}
+
+fn get_state_dir() -> String {
+    let v = env_get("SCX_STATE_DIR");
+    let mut out = String::new();
+    if v.len() > 0 {
+        out.push_str(v.as_str());
+    } else {
+        out.push_str("/run/scx-loader");
+    }
+    v.free();
+    out
+}
+
+fn get_bin_dir() -> String {
+    let v = env_get("SCX_BIN_DIR");
+    let mut out = String::new();
+    if v.len() > 0 {
+        out.push_str(v.as_str());
+    } else {
+        out.push_str("/usr/bin");
+    }
+    v.free();
+    out
+}
+
+fn get_config_file() -> String {
+    let v = env_get("SCX_CONFIG_FILE");
+    let mut out = String::new();
+    if v.len() > 0 {
+        out.push_str(v.as_str());
+    } else {
+        out.push_str("/etc/scx_loader.toml");
+    }
+    v.free();
+    out
+}
+
+fn read_toml_key(content_raw: str, key: str) -> String {
+    let content = String::from(content_raw);
+    let clen = content.len();
+    let mut pos: i64 = 0;
+    let mut result = String::new();
+    while pos < clen {
+        let rest = content.slice(pos, clen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = clen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let line = content.slice(pos, line_end);
+        let trimmed = trim_ws(line.as_str());
+        if trimmed.len() > 0 && !trimmed.starts_with("#") {
+            let eq_pos = find_char(trimmed.as_str(), "=");
+            if eq_pos > 0 {
+                let k_part = trimmed.slice(0, eq_pos);
+                let k_trim = trim_ws(k_part.as_str());
+                if k_trim.eq(key) {
+                    let v_part = trimmed.slice(eq_pos + 1, trimmed.len());
+                    let v_clean = strip_quotes(v_part.as_str());
+                    result.free();
+                    result = v_clean;
+                    v_part.free();
+                }
+                k_trim.free();
+                k_part.free();
+            }
+        }
+        trimmed.free();
+        line.free();
+        pos = line_end + 1;
+    }
+    content.free();
+    result
+}
+
+fn mode_flags_for(sched_raw: str, mode_raw: str) -> String {
+    let sched = String::from(sched_raw);
+    let mode = to_lower_str(mode_raw);
+    let mut flags = String::new();
+    if sched.eq("scx_lavd") {
+        if mode.eq("gaming") || mode.eq("lowlatency") {
+            flags.push_str("--performance");
+        } else if mode.eq("powersave") {
+            flags.push_str("--powersave");
+        } else {
+            flags.push_str("--autopower");
+        }
+    } else if sched.eq("scx_bpfland") {
+        if mode.eq("gaming") {
+            flags.push_str("-s 5000 -S 500 -l 5000 -m performance");
+        } else if mode.eq("powersave") {
+            flags.push_str("-m powersave");
+        } else if mode.eq("lowlatency") {
+            flags.push_str("-s 5000 -S 500 -l 5000");
+        } else if mode.eq("server") {
+            flags.push_str("-s 20000");
+        } else {
+            flags.push_str("-m all");
+        }
+    } else if sched.eq("scx_cosmos") || sched.eq("scx_flash") || sched.eq("scx_p2dq") {
+        if mode.eq("gaming") {
+            flags.push_str("-m performance");
+        } else if mode.eq("powersave") {
+            flags.push_str("-m powersave");
+        } else if mode.eq("lowlatency") {
+            flags.push_str("-m lowlatency");
+        } else {
+            flags.push_str("");
+        }
+    } else {
+        // Generic scx_* scheduler: pass no extra flags for auto, or -m <mode> if non-auto
+        if !mode.eq("auto") {
+            flags.push_str("-m ");
+            flags.push_str(mode.as_str());
+        }
+    }
+    mode.free();
+    sched.free();
+    flags
+}
+
+fn list_supported_scheds(bin_dir: str) -> String {
+    let entries = fs_list_dir(bin_dir);
+    let elen = entries.len();
+    let mut pos: i64 = 0;
+    let mut out = String::new();
+    while pos < elen {
+        let rest = entries.slice(pos, elen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = elen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let name = entries.slice(pos, line_end);
+        let tname = trim_ws(name.as_str());
+        if is_safe_sched_name(tname.as_str())
+            && !tname.eq("scx_loader")
+            && !tname.eq("scx_loader.service")
+        {
+            let mut full = String::from(bin_dir);
+            full.push_str("/");
+            full.push_str(tname.as_str());
+            if access(full.as_str(), 1) == 0 {
+                if out.len() > 0 {
+                    out.push_str(",");
+                }
+                out.push_str(tname.as_str());
+            }
+            full.free();
+        }
+        tname.free();
+        name.free();
+        pos = line_end + 1;
+    }
+    entries.free();
+    out
+}
+
+fn pick_default_sched(bin_dir: str, cfg_sched_raw: str) -> String {
+    let cfg_sched = String::from(cfg_sched_raw);
+    let mut picked = String::new();
+    if cfg_sched.len() > 0 && is_safe_sched_name(cfg_sched.as_str()) {
+        let mut p = String::from(bin_dir);
+        p.push_str("/");
+        p.push_str(cfg_sched.as_str());
+        let exists = access(p.as_str(), 1) == 0;
+        p.free();
+        if exists {
+            picked.push_str(cfg_sched.as_str());
+        }
+    }
+    cfg_sched.free();
+    if picked.len() == 0 {
+        let avail = list_supported_scheds(bin_dir);
+        if avail.len() > 0 {
+            let comma = find_char(avail.as_str(), ",");
+            if comma >= 0 {
+                let sub = avail.slice(0, comma);
+                picked.push_str(sub.as_str());
+                sub.free();
+            } else {
+                picked.push_str(avail.as_str());
+            }
+        }
+        avail.free();
+    }
+    picked
+}
+
+fn write_state_file(state_dir: str, sched: str, mode: str, pid: i32, status: str) {
+    let mut path = String::from(state_dir);
+    path.push_str("/state");
+    let pid_s = i32_to_string(pid);
+    let mut content = String::from("status=");
+    content.push_str(status);
+    content.push_str("\nsched=");
+    content.push_str(sched);
+    content.push_str("\nmode=");
+    content.push_str(mode);
+    content.push_str("\npid=");
+    content.push_str(pid_s.as_str());
+    content.push_str("\n");
+    fs_write(path.as_str(), content.as_str());
+    content.free();
+    pid_s.free();
+    path.free();
+}
+
+fn stop_child_pid(pid: i32) {
+    if pid > 1 {
+        if kill(pid, 0) == 0 {
+            kill(pid, 15);
+            let mut waited: i32 = 0;
+            while waited < 20 {
+                usleep(50000);
+                if kill(pid, 0) != 0 {
+                    break;
+                }
+                waited = waited + 1;
+            }
+            if kill(pid, 0) == 0 {
+                kill(pid, 9);
+                usleep(50000);
+            }
+        }
+    }
+}
+
+fn start_sched_process(state_dir: str, bin_dir: str, sched: str, mode: str) -> i32 {
+    let mut out_pid: i32 = -1;
+    if is_safe_sched_name(sched) {
+        let mut bin_path = String::from(bin_dir);
+        bin_path.push_str("/");
+        bin_path.push_str(sched);
+        if access(bin_path.as_str(), 1) == 0 {
+            let mut child_pid_path = String::from(state_dir);
+            child_pid_path.push_str("/child.pid");
+            let mut log_path = String::from(state_dir);
+            log_path.push_str("/sched.log");
+            let flags = mode_flags_for(sched, mode);
+
+            let mut cmd = String::from("'");
+            cmd.push_str(bin_path.as_str());
+            cmd.push_str("'");
+            if flags.len() > 0 {
+                cmd.push_str(" ");
+                cmd.push_str(flags.as_str());
+            }
+            cmd.push_str(" >'");
+            cmd.push_str(log_path.as_str());
+            cmd.push_str("' 2>&1 & echo $! > '");
+            cmd.push_str(child_pid_path.as_str());
+            cmd.push_str("'");
+
+            let rc = exec_status(cmd.as_str());
+            cmd.free();
+            flags.free();
+            log_path.free();
+
+            if rc == 0 {
+                usleep(50000);
+                let pid_txt = fs_read(child_pid_path.as_str());
+                let cpid = parse_i32_str(pid_txt.as_str());
+                pid_txt.free();
+                if cpid > 1 && kill(cpid, 0) == 0 {
+                    out_pid = cpid;
+                }
+            }
+            child_pid_path.free();
+        }
+        bin_path.free();
+    }
+    out_pid
+}
+
+fn split_field(s_raw: str, idx: i32) -> String {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut cur: i32 = 0;
+    let mut start: i64 = 0;
+    let mut out = String::new();
+    for i in 0..slen {
+        let c = s.slice(i, i + 1);
+        if c.eq("|") {
+            if cur == idx {
+                let sub = s.slice(start, i);
+                out.push_str(sub.as_str());
+                sub.free();
+            }
+            cur = cur + 1;
+            start = i + 1;
+        }
+        c.free();
+    }
+    if cur == idx && start <= slen {
+        let sub = s.slice(start, slen);
+        out.push_str(sub.as_str());
+        sub.free();
+    }
+    s.free();
+    out
+}
+
+fn print_help() {
+    println("fust-scx-loader (Fust sched_ext scheduler loader daemon)");
+    println("Usage:");
+    println("  fust-scx-loader             Run the scheduler loader daemon");
+    println("  fust-scx-loader --help      Show this help message");
+    println("  fust-scx-loader --version   Show version information");
+    println("");
+    println("Environment variables:");
+    println("  SCX_STATE_DIR    State/IPC directory (default: /run/scx-loader)");
+    println("  SCX_BIN_DIR      Directory containing scx_* binaries (default: /usr/bin)");
+    println("  SCX_CONFIG_FILE  Loader TOML config (default: /etc/scx_loader.toml)");
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs >= 2 {
+        let a1 = arg_get(1);
+        if a1.eq("--help") || a1.eq("-h") {
+            print_help();
+            a1.free();
+            exit(0);
+        } else if a1.eq("--version") || a1.eq("-V") {
+            println("scx_loader 0.1.0 (fust-scx-loader)");
+            a1.free();
+            exit(0);
+        } else {
+            eprintln("fust-scx-loader: unknown argument:", a1.as_str());
+            a1.free();
+            exit(1);
+        }
+    }
+
+    let state_dir = get_state_dir();
+    let bin_dir = get_bin_dir();
+    let cfg_file = get_config_file();
+
+    let mut mkdir_cmd = String::from("mkdir -p '");
+    mkdir_cmd.push_str(state_dir.as_str());
+    mkdir_cmd.push_str("'");
+    exec_status(mkdir_cmd.as_str());
+    mkdir_cmd.free();
+
+    let mut pid_file = String::from(state_dir.as_str());
+    pid_file.push_str("/loader.pid");
+    let my_pid = getpid();
+    let my_pid_s = i32_to_string(my_pid);
+    fs_write(pid_file.as_str(), my_pid_s.as_str());
+    my_pid_s.free();
+    pid_file.free();
+
+    let cfg_txt = fs_read(cfg_file.as_str());
+    let cfg_sched = read_toml_key(cfg_txt.as_str(), "default_sched");
+    let cfg_mode_raw = read_toml_key(cfg_txt.as_str(), "default_mode");
+    cfg_txt.free();
+
+    let mut cfg_mode = String::from("auto");
+    if cfg_mode_raw.len() > 0 && is_valid_mode(cfg_mode_raw.as_str()) {
+        cfg_mode.free();
+        cfg_mode = to_lower_str(cfg_mode_raw.as_str());
+    }
+    cfg_mode_raw.free();
+
+    let mut cur_sched = String::new();
+    let mut cur_mode = String::from(cfg_mode.as_str());
+    let mut cur_pid: i32 = -1;
+
+    // If default_sched is explicitly configured in scx_loader.toml, auto-start it
+    if cfg_sched.len() > 0 && is_safe_sched_name(cfg_sched.as_str()) {
+        let spawned = start_sched_process(state_dir.as_str(), bin_dir.as_str(), cfg_sched.as_str(), cur_mode.as_str());
+        if spawned > 0 {
+            cur_sched.free();
+            cur_sched = String::from(cfg_sched.as_str());
+            cur_pid = spawned;
+            write_state_file(state_dir.as_str(), cur_sched.as_str(), cur_mode.as_str(), cur_pid, "running");
+        } else {
+            write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+        }
+    } else {
+        write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+    }
+
+    let mut cmd_file = String::from(state_dir.as_str());
+    cmd_file.push_str("/command");
+    let mut resp_file = String::from(state_dir.as_str());
+    resp_file.push_str("/response");
+    let mut stop_flag = String::from(state_dir.as_str());
+    stop_flag.push_str("/shutdown");
+
+    let mut running = true;
+    while running {
+        // Check if active child exited unexpectedly
+        if cur_pid > 1 {
+            if kill(cur_pid, 0) != 0 {
+                cur_pid = -1;
+                cur_sched.free();
+                cur_sched = String::new();
+                write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+            }
+        }
+
+        if access(stop_flag.as_str(), 0) == 0 {
+            let mut rm_stop = String::from("rm -f '");
+            rm_stop.push_str(stop_flag.as_str());
+            rm_stop.push_str("'");
+            exec_status(rm_stop.as_str());
+            rm_stop.free();
+            stop_child_pid(cur_pid);
+            cur_pid = -1;
+            write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+            running = false;
+        } else if access(cmd_file.as_str(), 0) == 0 {
+            let raw_cmd = fs_read(cmd_file.as_str());
+            let mut rm_cmd = String::from("rm -f '");
+            rm_cmd.push_str(cmd_file.as_str());
+            rm_cmd.push_str("'");
+            exec_status(rm_cmd.as_str());
+            rm_cmd.free();
+
+            let cmd_trim = trim_ws(raw_cmd.as_str());
+            raw_cmd.free();
+
+            let op = split_field(cmd_trim.as_str(), 0);
+            let arg_sched = split_field(cmd_trim.as_str(), 1);
+            let arg_mode = split_field(cmd_trim.as_str(), 2);
+            cmd_trim.free();
+
+            let mut resp = String::new();
+
+            if op.eq("get") {
+                if cur_pid > 1 && kill(cur_pid, 0) == 0 && cur_sched.len() > 0 {
+                    let mtitle = format_mode_title(cur_mode.as_str());
+                    resp.push_str("ok|running ");
+                    resp.push_str(cur_sched.as_str());
+                    resp.push_str(" in ");
+                    resp.push_str(mtitle.as_str());
+                    resp.push_str(" mode");
+                    mtitle.free();
+                } else {
+                    resp.push_str("ok|no scx scheduler running");
+                }
+            } else if op.eq("list") {
+                let avail = list_supported_scheds(bin_dir.as_str());
+                resp.push_str("ok|");
+                resp.push_str(avail.as_str());
+                avail.free();
+            } else if op.eq("stop") {
+                if cur_pid > 1 && kill(cur_pid, 0) == 0 {
+                    stop_child_pid(cur_pid);
+                    cur_pid = -1;
+                    cur_sched.free();
+                    cur_sched = String::new();
+                    write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+                    resp.push_str("ok|stopped");
+                } else {
+                    cur_pid = -1;
+                    cur_sched.free();
+                    cur_sched = String::new();
+                    write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+                    resp.push_str("ok|no scx scheduler running");
+                }
+            } else if op.eq("start") || op.eq("switch") {
+                let mut target_sched = String::new();
+                if arg_sched.len() > 0 {
+                    target_sched.push_str(arg_sched.as_str());
+                } else if cur_sched.len() > 0 {
+                    target_sched.push_str(cur_sched.as_str());
+                } else {
+                    let def_s = pick_default_sched(bin_dir.as_str(), cfg_sched.as_str());
+                    target_sched.push_str(def_s.as_str());
+                    def_s.free();
+                }
+
+                let mut target_mode = String::new();
+                if arg_mode.len() > 0 {
+                    let lm = to_lower_str(arg_mode.as_str());
+                    target_mode.push_str(lm.as_str());
+                    lm.free();
+                } else if cur_mode.len() > 0 {
+                    target_mode.push_str(cur_mode.as_str());
+                } else {
+                    target_mode.push_str("auto");
+                }
+
+                if target_sched.len() == 0 || !is_safe_sched_name(target_sched.as_str()) {
+                    resp.push_str("err|no valid scheduler specified or available");
+                } else if !is_valid_mode(target_mode.as_str()) {
+                    resp.push_str("err|invalid mode: ");
+                    resp.push_str(target_mode.as_str());
+                } else {
+                    stop_child_pid(cur_pid);
+                    cur_pid = -1;
+                    let new_pid = start_sched_process(state_dir.as_str(), bin_dir.as_str(), target_sched.as_str(), target_mode.as_str());
+                    if new_pid > 0 {
+                        cur_pid = new_pid;
+                        cur_sched.free();
+                        cur_sched = String::from(target_sched.as_str());
+                        cur_mode.free();
+                        cur_mode = String::from(target_mode.as_str());
+                        write_state_file(state_dir.as_str(), cur_sched.as_str(), cur_mode.as_str(), cur_pid, "running");
+                        let mtitle = format_mode_title(cur_mode.as_str());
+                        if op.eq("start") {
+                            resp.push_str("ok|started ");
+                        } else {
+                            resp.push_str("ok|switched to ");
+                        }
+                        resp.push_str(cur_sched.as_str());
+                        resp.push_str(" in ");
+                        resp.push_str(mtitle.as_str());
+                        resp.push_str(" mode");
+                        mtitle.free();
+                    } else {
+                        write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+                        resp.push_str("err|failed to start scheduler: ");
+                        resp.push_str(target_sched.as_str());
+                    }
+                }
+                target_mode.free();
+                target_sched.free();
+            } else if op.eq("restart") {
+                if cur_sched.len() == 0 {
+                    resp.push_str("err|no scx scheduler running to restart");
+                } else {
+                    stop_child_pid(cur_pid);
+                    cur_pid = -1;
+                    let new_pid = start_sched_process(state_dir.as_str(), bin_dir.as_str(), cur_sched.as_str(), cur_mode.as_str());
+                    if new_pid > 0 {
+                        cur_pid = new_pid;
+                        write_state_file(state_dir.as_str(), cur_sched.as_str(), cur_mode.as_str(), cur_pid, "running");
+                        let mtitle = format_mode_title(cur_mode.as_str());
+                        resp.push_str("ok|restarted ");
+                        resp.push_str(cur_sched.as_str());
+                        resp.push_str(" in ");
+                        resp.push_str(mtitle.as_str());
+                        resp.push_str(" mode");
+                        mtitle.free();
+                    } else {
+                        cur_sched.free();
+                        cur_sched = String::new();
+                        write_state_file(state_dir.as_str(), "", cur_mode.as_str(), -1, "stopped");
+                        resp.push_str("err|failed to restart scheduler");
+                    }
+                }
+            } else {
+                resp.push_str("err|unknown loader command: ");
+                resp.push_str(op.as_str());
+            }
+
+            fs_write(resp_file.as_str(), resp.as_str());
+            resp.free();
+            arg_mode.free();
+            arg_sched.free();
+            op.free();
+        }
+
+        usleep(50000);
+    }
+
+    stop_flag.free();
+    resp_file.free();
+    cmd_file.free();
+    cur_mode.free();
+    cur_sched.free();
+    cfg_mode.free();
+    cfg_sched.free();
+    cfg_file.free();
+    bin_dir.free();
+    state_dir.free();
+}

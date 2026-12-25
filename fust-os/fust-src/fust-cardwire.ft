@@ -1,0 +1,664 @@
+// Fust fust-cardwire — GPU enumeration & PRIME offload launcher (/usr/bin/fust-cardwire)
+// Replaces the `cardwire` CLI (`list`, `list --json`, `launch`) used by
+// `bazzite-steam` and `switcherooctl` by reading Linux DRM sysfs directly.
+// Override sysfs path with CARDWIRE_SYSFS_DRM (default: /sys/class/drm) for testing.
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn setenv(name: str, value: str, overwrite: i32) -> i32;
+extern "C" fn strcmp(a: str, b: str) -> i32;
+extern "C" fn exit(code: i32);
+
+fn str_eq(a: str, b: str) -> bool {
+    strcmp(a, b) == 0
+}
+
+fn trim_ws(s_raw: str) -> String {
+    let s = String::from(s_raw);
+    let len = s.len();
+    let mut start: i64 = 0;
+    let mut end: i64 = len;
+    let mut done_start = false;
+    for i in 0..len {
+        if !done_start {
+            let c = s.slice(i, i + 1);
+            if c.eq(" ") || c.eq("\n") || c.eq("\r") || c.eq("\t") {
+                start = i + 1;
+            } else {
+                done_start = true;
+            }
+            c.free();
+        }
+    }
+    let mut done_end = false;
+    let mut j = len - 1;
+    while j >= start && !done_end {
+        let c = s.slice(j, j + 1);
+        if c.eq(" ") || c.eq("\n") || c.eq("\r") || c.eq("\t") {
+            end = j;
+            j = j - 1;
+        } else {
+            done_end = true;
+        }
+        c.free();
+    }
+    let out = if start >= end {
+        String::from("")
+    } else {
+        s.slice(start, end)
+    };
+    s.free();
+    out
+}
+
+fn parse_i64_str(s_raw: str) -> i64 {
+    let s = trim_ws(s_raw);
+    let len = s.len();
+    let mut val: i64 = 0;
+    let mut ok = len > 0;
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        let cs = c.as_str();
+        if str_eq(cs, "0") { val = val * 10 + 0; }
+        else if str_eq(cs, "1") { val = val * 10 + 1; }
+        else if str_eq(cs, "2") { val = val * 10 + 2; }
+        else if str_eq(cs, "3") { val = val * 10 + 3; }
+        else if str_eq(cs, "4") { val = val * 10 + 4; }
+        else if str_eq(cs, "5") { val = val * 10 + 5; }
+        else if str_eq(cs, "6") { val = val * 10 + 6; }
+        else if str_eq(cs, "7") { val = val * 10 + 7; }
+        else if str_eq(cs, "8") { val = val * 10 + 8; }
+        else if str_eq(cs, "9") { val = val * 10 + 9; }
+        else { ok = false; }
+        c.free();
+    }
+    s.free();
+    if ok { val } else { -1 }
+}
+
+fn is_card_dir_name(name_raw: str) -> bool {
+    let s = String::from(name_raw);
+    let len = s.len();
+    let mut ok = false;
+    if len >= 5 && s.starts_with("card") {
+        ok = true;
+        for i in 4..len {
+            let c = s.slice(i, i + 1);
+            let cs = c.as_str();
+            let is_digit = str_eq(cs, "0") || str_eq(cs, "1") || str_eq(cs, "2")
+                || str_eq(cs, "3") || str_eq(cs, "4") || str_eq(cs, "5")
+                || str_eq(cs, "6") || str_eq(cs, "7") || str_eq(cs, "8") || str_eq(cs, "9");
+            if !is_digit {
+                ok = false;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    ok
+}
+
+fn read_trimmed_file(path: str) -> String {
+    if access(path, 0) != 0 {
+        return String::from("");
+    }
+    let raw = fs_read(path);
+    let trimmed = trim_ws(raw.as_str());
+    raw.free();
+    trimmed
+}
+
+fn parse_uevent_key(uevent_raw: str, key: str) -> String {
+    let s = String::from(uevent_raw);
+    let len = s.len();
+    let mut prefix = String::from(key);
+    prefix.push_str("=");
+    let plen = prefix.len();
+
+    let mut result = String::from("");
+    let mut line_start: i64 = 0;
+    let mut found = false;
+
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        if c.eq("\n") {
+            if !found && i > line_start {
+                let line = s.slice(line_start, i);
+                if line.starts_with(prefix.as_str()) {
+                    result.free();
+                    result = line.slice(plen, line.len());
+                    found = true;
+                }
+                line.free();
+            }
+            line_start = i + 1;
+        }
+        c.free();
+    }
+    if !found && len > line_start {
+        let line = s.slice(line_start, len);
+        if line.starts_with(prefix.as_str()) {
+            result.free();
+            result = line.slice(plen, line.len());
+        }
+        line.free();
+    }
+
+    prefix.free();
+    s.free();
+    let out = trim_ws(result.as_str());
+    result.free();
+    out
+}
+
+fn vendor_display_name(vendor: str) -> str {
+    if str_eq(vendor, "0x10de") || str_eq(vendor, "0x10DE") {
+        "NVIDIA"
+    } else if str_eq(vendor, "0x1002") {
+        "AMD"
+    } else if str_eq(vendor, "0x8086") {
+        "Intel"
+    } else if str_eq(vendor, "0x1af4") {
+        "VirtIO"
+    } else if str_eq(vendor, "0x1234") {
+        "QEMU"
+    } else {
+        "Unknown"
+    }
+}
+
+fn json_escape(s_raw: str) -> String {
+    let s = String::from(s_raw);
+    let len = s.len();
+    let mut out = String::from("");
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        if c.eq("\"") {
+            out.push_str("\\\"");
+        } else if c.eq("\\") {
+            out.push_str("\\\\");
+        } else if c.eq("\n") {
+            out.push_str("\\n");
+        } else if c.eq("\r") {
+            out.push_str("\\r");
+        } else if c.eq("\t") {
+            out.push_str("\\t");
+        } else {
+            out.push_str(c.as_str());
+        }
+        c.free();
+    }
+    s.free();
+    out
+}
+
+fn shell_quote(s_raw: str) -> String {
+    let s = String::from(s_raw);
+    let len = s.len();
+    let mut out = String::from("'");
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        if c.eq("'") {
+            out.push_str("'\\''");
+        } else {
+            out.push_str(c.as_str());
+        }
+        c.free();
+    }
+    out.push_str("'");
+    s.free();
+    out
+}
+
+fn get_drm_root() -> String {
+    let env_dir = env_get("CARDWIRE_SYSFS_DRM");
+    if env_dir.len() > 0 {
+        env_dir
+    } else {
+        env_dir.free();
+        String::from("/sys/class/drm")
+    }
+}
+
+// Returns newline-separated sorted list of valid card names (e.g. "card0\ncard1\n")
+fn collect_cards_text(drm_root: str) -> String {
+    if access(drm_root, 0) != 0 {
+        return String::from("");
+    }
+    let listing = fs_list_dir(drm_root);
+    let llen = listing.len();
+    let mut valid_cards = String::from("");
+    let mut count: i64 = 0;
+    let mut line_start: i64 = 0;
+
+    for i in 0..llen {
+        let c = listing.slice(i, i + 1);
+        if c.eq("\n") {
+            if i > line_start {
+                let name = listing.slice(line_start, i);
+                if is_card_dir_name(name.as_str()) {
+                    let mut vpath = String::from(drm_root);
+                    vpath.push_str("/");
+                    vpath.push_str(name.as_str());
+                    vpath.push_str("/device/vendor");
+                    if access(vpath.as_str(), 0) == 0 {
+                        valid_cards.push_str(name.as_str());
+                        valid_cards.push_str("\n");
+                        count = count + 1;
+                    }
+                    vpath.free();
+                }
+                name.free();
+            }
+            line_start = i + 1;
+        }
+        c.free();
+    }
+    if llen > line_start {
+        let name = listing.slice(line_start, llen);
+        if is_card_dir_name(name.as_str()) {
+            let mut vpath = String::from(drm_root);
+            vpath.push_str("/");
+            vpath.push_str(name.as_str());
+            vpath.push_str("/device/vendor");
+            if access(vpath.as_str(), 0) == 0 {
+                valid_cards.push_str(name.as_str());
+                valid_cards.push_str("\n");
+                count = count + 1;
+            }
+            vpath.free();
+        }
+        name.free();
+    }
+    listing.free();
+
+    // Sort by card number ascending (card0, card1, ...) by scanning 0..64
+    let mut out = String::from("");
+    if count <= 1 {
+        out.push_str(valid_cards.as_str());
+    } else {
+        for num in 0..64 {
+            let mut target = String::from("card");
+            if num >= 10 {
+                let d1 = num / 10;
+                let d2 = num - d1 * 10;
+                target.push_str(digit_str(d1));
+                target.push_str(digit_str(d2));
+            } else {
+                target.push_str(digit_str(num));
+            }
+            let vlen = valid_cards.len();
+            let mut ls: i64 = 0;
+            let mut matched = false;
+            for i in 0..vlen {
+                let ch = valid_cards.slice(i, i + 1);
+                if ch.eq("\n") {
+                    if !matched && i > ls {
+                        let line = valid_cards.slice(ls, i);
+                        if line.eq(target.as_str()) {
+                            out.push_str(target.as_str());
+                            out.push_str("\n");
+                            matched = true;
+                        }
+                        line.free();
+                    }
+                    ls = i + 1;
+                }
+                ch.free();
+            }
+            target.free();
+        }
+    }
+    valid_cards.free();
+    out
+}
+
+fn digit_str(d: i64) -> str {
+    if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+}
+
+fn count_lines(text: str) -> i64 {
+    let s = String::from(text);
+    let len = s.len();
+    let mut n: i64 = 0;
+    let mut ls: i64 = 0;
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        if c.eq("\n") {
+            if i > ls {
+                n = n + 1;
+            }
+            ls = i + 1;
+        }
+        c.free();
+    }
+    if len > ls {
+        n = n + 1;
+    }
+    s.free();
+    n
+}
+
+fn get_line(text: str, idx: i64) -> String {
+    let s = String::from(text);
+    let len = s.len();
+    let mut cur: i64 = 0;
+    let mut ls: i64 = 0;
+    let mut out = String::from("");
+    let mut found = false;
+    for i in 0..len {
+        let c = s.slice(i, i + 1);
+        if c.eq("\n") {
+            if !found && i > ls {
+                if cur == idx {
+                    out.free();
+                    out = s.slice(ls, i);
+                    found = true;
+                }
+                cur = cur + 1;
+            }
+            ls = i + 1;
+        }
+        c.free();
+    }
+    if !found && len > ls && cur == idx {
+        out.free();
+        out = s.slice(ls, len);
+    }
+    s.free();
+    out
+}
+
+fn cmd_list(as_json: bool) -> i32 {
+    let drm_root = get_drm_root();
+    let cards_text = collect_cards_text(drm_root.as_str());
+    let count = count_lines(cards_text.as_str());
+
+    if as_json {
+        print("[");
+    }
+
+    for i in 0..count {
+        let card = get_line(cards_text.as_str(), i);
+        let mut base = String::from(drm_root.as_str());
+        base.push_str("/");
+        base.push_str(card.as_str());
+        base.push_str("/device");
+
+        let mut p_vendor = String::from(base.as_str());
+        p_vendor.push_str("/vendor");
+        let vendor = read_trimmed_file(p_vendor.as_str());
+        p_vendor.free();
+
+        let mut p_device = String::from(base.as_str());
+        p_device.push_str("/device");
+        let device = read_trimmed_file(p_device.as_str());
+        p_device.free();
+
+        let mut p_boot = String::from(base.as_str());
+        p_boot.push_str("/boot_vga");
+        let boot_str = read_trimmed_file(p_boot.as_str());
+        p_boot.free();
+        let is_boot = boot_str.eq("1");
+        boot_str.free();
+
+        let mut p_uevent = String::from(base.as_str());
+        p_uevent.push_str("/uevent");
+        let uevent = read_trimmed_file(p_uevent.as_str());
+        p_uevent.free();
+
+        let driver = parse_uevent_key(uevent.as_str(), "DRIVER");
+        let pci_slot = parse_uevent_key(uevent.as_str(), "PCI_SLOT_NAME");
+        uevent.free();
+
+        let is_nvidia = vendor.eq("0x10de") || vendor.eq("0x10DE") || driver.eq("nvidia");
+        let vname = vendor_display_name(vendor.as_str());
+
+        if as_json {
+            if i > 0 {
+                print(",");
+            }
+            let e_card = json_escape(card.as_str());
+            let e_vendor = json_escape(vendor.as_str());
+            let e_vname = json_escape(vname);
+            let e_device = json_escape(device.as_str());
+            let e_driver = json_escape(driver.as_str());
+            let e_slot = json_escape(pci_slot.as_str());
+
+            print("{\"index\":");
+            print(i);
+            print(",\"card\":\"");
+            print(e_card.as_str());
+            print("\",\"vendor\":\"");
+            print(e_vendor.as_str());
+            print("\",\"vendor_name\":\"");
+            print(e_vname.as_str());
+            print("\",\"device\":\"");
+            print(e_device.as_str());
+            print("\",\"driver\":\"");
+            print(e_driver.as_str());
+            print("\",\"pci_slot\":\"");
+            print(e_slot.as_str());
+            print("\",\"boot_vga\":");
+            if is_boot { print("true"); } else { print("false"); }
+            print(",\"nvidia\":");
+            if is_nvidia { print("true"); } else { print("false"); }
+            print("}");
+
+            e_card.free();
+            e_vendor.free();
+            e_vname.free();
+            e_device.free();
+            e_driver.free();
+            e_slot.free();
+        } else {
+            let role = if is_boot { "boot" } else { "dGPU" };
+            println(i, ":", card.as_str(), vname, vendor.as_str(), device.as_str(), driver.as_str(), pci_slot.as_str(), role);
+        }
+
+        driver.free();
+        pci_slot.free();
+        vendor.free();
+        device.free();
+        base.free();
+        card.free();
+    }
+
+    if as_json {
+        println("]");
+    } else if count == 0 {
+        println("No DRM GPUs found in", drm_root.as_str());
+    }
+
+    cards_text.free();
+    drm_root.free();
+    0
+}
+
+fn cmd_launch(nargs: i32) -> i32 {
+    let mut gpu_idx: i64 = -1;
+    let mut cmd_start: i32 = -1;
+    let mut parse_err: i32 = 0;
+
+    let mut i: i32 = 2;
+    while i < nargs && parse_err == 0 {
+        let arg = arg_get(i);
+        if cmd_start < 0 && (arg.eq("--gpu") || arg.eq("-g")) {
+            if i + 1 >= nargs {
+                eprintln("cardwire launch: --gpu requires an index");
+                parse_err = 2;
+            } else {
+                let val = arg_get(i + 1);
+                gpu_idx = parse_i64_str(val.as_str());
+                val.free();
+                if gpu_idx < 0 {
+                    eprintln("cardwire launch: invalid --gpu index");
+                    parse_err = 2;
+                }
+            }
+            i = i + 2;
+        } else if cmd_start < 0 && arg.eq("--") {
+            cmd_start = i + 1;
+            i = nargs;
+        } else if cmd_start < 0 {
+            cmd_start = i;
+            i = nargs;
+        } else {
+            i = i + 1;
+        }
+        arg.free();
+    }
+
+    if parse_err != 0 {
+        return parse_err;
+    }
+
+    if cmd_start < 0 || cmd_start >= nargs {
+        eprintln("cardwire launch: missing command");
+        return 2;
+    }
+
+    let drm_root = get_drm_root();
+    let cards_text = collect_cards_text(drm_root.as_str());
+    let count = count_lines(cards_text.as_str());
+
+    let mut target_idx: i64 = gpu_idx;
+    if target_idx >= 0 {
+        if target_idx >= count {
+            eprintln("cardwire launch: GPU index out of range:", target_idx);
+            cards_text.free();
+            drm_root.free();
+            return 1;
+        }
+    } else if count > 0 {
+        // Default to first non-boot_vga GPU if present, else 0
+        target_idx = 0;
+        let mut picked = false;
+        for k in 0..count {
+            if !picked {
+                let card = get_line(cards_text.as_str(), k);
+                let mut p_boot = String::from(drm_root.as_str());
+                p_boot.push_str("/");
+                p_boot.push_str(card.as_str());
+                p_boot.push_str("/device/boot_vga");
+                let boot_str = read_trimmed_file(p_boot.as_str());
+                p_boot.free();
+                if !boot_str.eq("1") {
+                    target_idx = k;
+                    picked = true;
+                }
+                boot_str.free();
+                card.free();
+            }
+        }
+    }
+
+    if target_idx >= 0 && count > 0 {
+        let card = get_line(cards_text.as_str(), target_idx);
+        let mut p_vendor = String::from(drm_root.as_str());
+        p_vendor.push_str("/");
+        p_vendor.push_str(card.as_str());
+        p_vendor.push_str("/device/vendor");
+        let vendor = read_trimmed_file(p_vendor.as_str());
+        p_vendor.free();
+
+        let mut p_uevent = String::from(drm_root.as_str());
+        p_uevent.push_str("/");
+        p_uevent.push_str(card.as_str());
+        p_uevent.push_str("/device/uevent");
+        let uevent = read_trimmed_file(p_uevent.as_str());
+        p_uevent.free();
+        let driver = parse_uevent_key(uevent.as_str(), "DRIVER");
+        uevent.free();
+
+        let is_nvidia = vendor.eq("0x10de") || vendor.eq("0x10DE") || driver.eq("nvidia");
+        if is_nvidia {
+            setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 1);
+            setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 1);
+            setenv("__VK_LAYER_NV_optimus", "NVIDIA_only", 1);
+        } else if count > 1 || gpu_idx >= 0 {
+            setenv("DRI_PRIME", "1", 1);
+        }
+
+        driver.free();
+        vendor.free();
+        card.free();
+    }
+    cards_text.free();
+    drm_root.free();
+
+    let mut cmd = String::from("");
+    let mut j: i32 = cmd_start;
+    while j < nargs {
+        if j > cmd_start {
+            cmd.push_str(" ");
+        }
+        let a = arg_get(j);
+        let q = shell_quote(a.as_str());
+        cmd.push_str(q.as_str());
+        q.free();
+        a.free();
+        j = j + 1;
+    }
+
+    let rc = exec_status(cmd.as_str());
+    cmd.free();
+    rc
+}
+
+fn print_help() {
+    println("fust-cardwire 0.1.0 - Fust GPU enumeration & PRIME offload CLI");
+    println("Usage:");
+    println("  cardwire list [--json]               List DRM GPUs from sysfs");
+    println("  cardwire launch [--gpu N] <cmd...>   Launch command with PRIME offload env");
+    println("  cardwire --help | -h                 Show this help");
+    println("  cardwire --version | -V              Show version");
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs < 2 {
+        print_help();
+        exit(0);
+    }
+
+    let sub = arg_get(1);
+    let sub_s = sub.as_str();
+    if str_eq(sub_s, "--help") || str_eq(sub_s, "-h") || str_eq(sub_s, "help") {
+        sub.free();
+        print_help();
+        exit(0);
+    } else if str_eq(sub_s, "--version") || str_eq(sub_s, "-V") || str_eq(sub_s, "version") {
+        sub.free();
+        println("fust-cardwire 0.1.0");
+        exit(0);
+    } else if str_eq(sub_s, "list") {
+        sub.free();
+        let mut as_json = false;
+        for i in 2..nargs {
+            let a = arg_get(i);
+            if a.eq("--json") || a.eq("-j") {
+                as_json = true;
+            }
+            a.free();
+        }
+        let rc = cmd_list(as_json);
+        exit(rc);
+    } else if str_eq(sub_s, "launch") {
+        sub.free();
+        let rc = cmd_launch(nargs);
+        exit(rc);
+    } else {
+        eprintln("cardwire: unknown command:", sub_s);
+        sub.free();
+        exit(2);
+    }
+}

@@ -12,6 +12,10 @@ for bin in \
     fust \
     fust-edit \
     fust-just \
-    fust-cli; do
+    fust-cli \
+    fust-cardwire \
+    fust-input-ignorelist \
+    fust-scxctl \
+    fust-scx-loader; do
     install -Dm755 "/ctx/fust-bin/${bin}" "/usr/bin/${bin}"
 done

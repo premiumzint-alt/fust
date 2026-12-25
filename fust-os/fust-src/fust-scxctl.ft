@@ -1,0 +1,460 @@
+// Fust fust-scxctl — sched_ext scheduler CLI (/usr/bin/fust-scxctl / /usr/bin/scxctl)
+// Drop-in CLI replacement for scxctl (from scx-tools):
+//   scxctl get
+//   scxctl list
+//   scxctl start -s <sched> [-m <mode>]
+//   scxctl switch [-s <sched>] [-m <mode>]
+//   scxctl stop
+//   scxctl restart
+//   scxctl --help | --version
+//
+// Communicates with fust-scx-loader via $SCX_STATE_DIR (default /run/scx-loader).
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn exit(code: i32);
+extern "C" fn kill(pid: i32, sig: i32) -> i32;
+extern "C" fn usleep(usec: u32) -> i32;
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    let s = String::from(s_raw);
+    let slen = s.len();
+    let mut res: i64 = -1;
+    for i in 0..slen {
+        if res < 0 {
+            let c = s.slice(i, i + 1);
+            if c.eq(ch) {
+                res = i;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    res
+}
+
+fn trim_ws(raw: str) -> String {
+    let s = String::from(raw);
+    let slen = s.len();
+    let mut start: i64 = 0;
+    while start < slen {
+        let c = s.slice(start, start + 1);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        start = start + 1;
+    }
+    let mut end: i64 = slen;
+    while end > start {
+        let c = s.slice(end - 1, end);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
+        c.free();
+        if !is_ws {
+            break;
+        }
+        end = end - 1;
+    }
+    let out = s.slice(start, end);
+    s.free();
+    out
+}
+
+fn parse_i32_str(raw: str) -> i32 {
+    let t = trim_ws(raw);
+    let tlen = t.len();
+    let mut val: i32 = 0;
+    let mut valid = tlen > 0;
+    for i in 0..tlen {
+        let c = t.slice(i, i + 1);
+        if c.eq("0") { val = val * 10 + 0; }
+        else if c.eq("1") { val = val * 10 + 1; }
+        else if c.eq("2") { val = val * 10 + 2; }
+        else if c.eq("3") { val = val * 10 + 3; }
+        else if c.eq("4") { val = val * 10 + 4; }
+        else if c.eq("5") { val = val * 10 + 5; }
+        else if c.eq("6") { val = val * 10 + 6; }
+        else if c.eq("7") { val = val * 10 + 7; }
+        else if c.eq("8") { val = val * 10 + 8; }
+        else if c.eq("9") { val = val * 10 + 9; }
+        else { valid = false; }
+        c.free();
+    }
+    t.free();
+    if !valid {
+        return -1;
+    }
+    val
+}
+
+fn is_char_allowed(ch: str) -> bool {
+    let alpha = String::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+    let alen = alpha.len();
+    let mut found = false;
+    for i in 0..alen {
+        if !found {
+            let sub = alpha.slice(i, i + 1);
+            if sub.eq(ch) {
+                found = true;
+            }
+            sub.free();
+        }
+    }
+    alpha.free();
+    found
+}
+
+fn is_safe_sched_name(name_raw: str) -> bool {
+    let s = String::from(name_raw);
+    let slen = s.len();
+    let mut ok = slen > 4 && s.starts_with("scx_");
+    if ok {
+        for i in 0..slen {
+            let c = s.slice(i, i + 1);
+            if !is_char_allowed(c.as_str()) {
+                ok = false;
+            }
+            c.free();
+            if !ok {
+                break;
+            }
+        }
+    }
+    s.free();
+    ok
+}
+
+fn get_state_dir() -> String {
+    let v = env_get("SCX_STATE_DIR");
+    let mut out = String::new();
+    if v.len() > 0 {
+        out.push_str(v.as_str());
+    } else {
+        out.push_str("/run/scx-loader");
+    }
+    v.free();
+    out
+}
+
+fn get_bin_dir() -> String {
+    let v = env_get("SCX_BIN_DIR");
+    let mut out = String::new();
+    if v.len() > 0 {
+        out.push_str(v.as_str());
+    } else {
+        out.push_str("/usr/bin");
+    }
+    v.free();
+    out
+}
+
+fn list_scheds_local(bin_dir: str) -> String {
+    let entries = fs_list_dir(bin_dir);
+    let elen = entries.len();
+    let mut pos: i64 = 0;
+    let mut out = String::new();
+    while pos < elen {
+        let rest = entries.slice(pos, elen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut line_end = elen;
+        if nl >= 0 {
+            line_end = pos + nl;
+        }
+        rest.free();
+        let name = entries.slice(pos, line_end);
+        let tname = trim_ws(name.as_str());
+        if is_safe_sched_name(tname.as_str())
+            && !tname.eq("scx_loader")
+            && !tname.eq("scx_loader.service")
+        {
+            let mut full = String::from(bin_dir);
+            full.push_str("/");
+            full.push_str(tname.as_str());
+            if access(full.as_str(), 1) == 0 {
+                if out.len() > 0 {
+                    out.push_str(",");
+                }
+                out.push_str(tname.as_str());
+            }
+            full.free();
+        }
+        tname.free();
+        name.free();
+        pos = line_end + 1;
+    }
+    entries.free();
+    out
+}
+
+fn format_sched_list(csv_raw: str) -> String {
+    let csv = String::from(csv_raw);
+    let mut out = String::from("supported schedulers: [");
+    let clen = csv.len();
+    if clen > 0 {
+        let mut pos: i64 = 0;
+        let mut first = true;
+        while pos < clen {
+            let rest = csv.slice(pos, clen);
+            let comma = find_char(rest.as_str(), ",");
+            let mut end = clen;
+            if comma >= 0 {
+                end = pos + comma;
+            }
+            rest.free();
+            let item = csv.slice(pos, end);
+            if item.len() > 0 {
+                if !first {
+                    out.push_str(", ");
+                }
+                out.push_str("\"");
+                out.push_str(item.as_str());
+                out.push_str("\"");
+                first = false;
+            }
+            item.free();
+            pos = end + 1;
+        }
+    }
+    out.push_str("]");
+    csv.free();
+    out
+}
+
+fn is_loader_running(state_dir: str) -> bool {
+    let mut pid_file = String::from(state_dir);
+    pid_file.push_str("/loader.pid");
+    let mut alive = false;
+    if access(pid_file.as_str(), 0) == 0 {
+        let txt = fs_read(pid_file.as_str());
+        let pid = parse_i32_str(txt.as_str());
+        txt.free();
+        if pid > 1 && kill(pid, 0) == 0 {
+            alive = true;
+        }
+    }
+    pid_file.free();
+    alive
+}
+
+fn send_loader_cmd(state_dir: str, payload: str) -> String {
+    let mut cmd_file = String::from(state_dir);
+    cmd_file.push_str("/command");
+    let mut resp_file = String::from(state_dir);
+    resp_file.push_str("/response");
+
+    let mut rm_cmd = String::from("rm -f '");
+    rm_cmd.push_str(resp_file.as_str());
+    rm_cmd.push_str("'");
+    exec_status(rm_cmd.as_str());
+    rm_cmd.free();
+
+    fs_write(cmd_file.as_str(), payload);
+    cmd_file.free();
+
+    let mut result = String::new();
+    let mut waited: i32 = 0;
+    while waited < 250 {
+        if access(resp_file.as_str(), 0) == 0 {
+            let raw = fs_read(resp_file.as_str());
+            let mut rm_r = String::from("rm -f '");
+            rm_r.push_str(resp_file.as_str());
+            rm_r.push_str("'");
+            exec_status(rm_r.as_str());
+            rm_r.free();
+            result.push_str(raw.as_str());
+            raw.free();
+            break;
+        }
+        usleep(20000);
+        waited = waited + 1;
+    }
+    resp_file.free();
+    if result.len() == 0 {
+        result.push_str("err|timed out waiting for scx_loader response");
+    }
+    result
+}
+
+fn print_help() {
+    println("scxctl (Fust sched_ext controller CLI)");
+    println("");
+    println("Usage: scxctl <COMMAND>");
+    println("");
+    println("Commands:");
+    println("  get                              Get the info on the running scheduler");
+    println("  list                             List all supported schedulers");
+    println("  start   -s <SCHED> [-m <MODE>]   Start a scheduler in a mode");
+    println("  switch  [-s <SCHED>] [-m <MODE>] Switch schedulers or modes");
+    println("  stop                             Stop the current scheduler");
+    println("  restart                          Restart the current scheduler");
+    println("  help                             Print this message");
+    println("");
+    println("Modes: auto, gaming, powersave, lowlatency, server");
+    println("");
+    println("Options:");
+    println("  -h, --help     Print help");
+    println("  -V, --version  Print version");
+}
+
+fn handle_response(resp_raw: str, is_list: bool) -> i32 {
+    let resp = String::from(resp_raw);
+    let mut rc: i32 = 0;
+    if resp.starts_with("ok|") {
+        let msg = resp.slice(3, resp.len());
+        if is_list {
+            let formatted = format_sched_list(msg.as_str());
+            println(formatted.as_str());
+            formatted.free();
+        } else {
+            println(msg.as_str());
+        }
+        msg.free();
+    } else if resp.starts_with("err|") {
+        let msg = resp.slice(4, resp.len());
+        eprintln("Error:", msg.as_str());
+        msg.free();
+        rc = 1;
+    } else {
+        eprintln("Error: unexpected response from scx_loader:", resp.as_str());
+        rc = 1;
+    }
+    resp.free();
+    rc
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs < 2 {
+        print_help();
+        exit(0);
+    }
+
+    let sub = arg_get(1);
+    let mut rc: i32 = 0;
+
+    if sub.eq("--help") || sub.eq("-h") || sub.eq("help") {
+        print_help();
+    } else if sub.eq("--version") || sub.eq("-V") || sub.eq("version") {
+        println("scxctl 0.1.0 (fust-scxctl)");
+    } else {
+        let state_dir = get_state_dir();
+        let bin_dir = get_bin_dir();
+
+        if sub.eq("list") {
+            if is_loader_running(state_dir.as_str()) {
+                let resp = send_loader_cmd(state_dir.as_str(), "list||");
+                rc = handle_response(resp.as_str(), true);
+                resp.free();
+            } else {
+                let csv = list_scheds_local(bin_dir.as_str());
+                let formatted = format_sched_list(csv.as_str());
+                println(formatted.as_str());
+                formatted.free();
+                csv.free();
+            }
+        } else if sub.eq("get") || sub.eq("stop") || sub.eq("restart") {
+            if !is_loader_running(state_dir.as_str()) {
+                eprintln("Error: scx_loader is not running");
+                rc = 1;
+            } else {
+                let mut payload = String::from(sub.as_str());
+                payload.push_str("||");
+                let resp = send_loader_cmd(state_dir.as_str(), payload.as_str());
+                payload.free();
+                rc = handle_response(resp.as_str(), false);
+                resp.free();
+            }
+        } else if sub.eq("start") || sub.eq("switch") {
+            let mut opt_sched = String::new();
+            let mut opt_mode = String::new();
+            let mut i: i32 = 2;
+            let mut parse_err = false;
+            let mut show_help = false;
+            while i < nargs && !parse_err && !show_help {
+                let a = arg_get(i);
+                if a.eq("-s") || a.eq("--sched") {
+                    if i + 1 < nargs {
+                        let val = arg_get(i + 1);
+                        opt_sched.free();
+                        opt_sched = val;
+                        i = i + 2;
+                    } else {
+                        eprintln("Error: missing value for", a.as_str());
+                        parse_err = true;
+                    }
+                } else if a.starts_with("-s=") {
+                    let val = a.slice(3, a.len());
+                    opt_sched.free();
+                    opt_sched = val;
+                    i = i + 1;
+                } else if a.starts_with("--sched=") {
+                    let val = a.slice(8, a.len());
+                    opt_sched.free();
+                    opt_sched = val;
+                    i = i + 1;
+                } else if a.eq("-m") || a.eq("--mode") {
+                    if i + 1 < nargs {
+                        let val = arg_get(i + 1);
+                        opt_mode.free();
+                        opt_mode = val;
+                        i = i + 2;
+                    } else {
+                        eprintln("Error: missing value for", a.as_str());
+                        parse_err = true;
+                    }
+                } else if a.starts_with("-m=") {
+                    let val = a.slice(3, a.len());
+                    opt_mode.free();
+                    opt_mode = val;
+                    i = i + 1;
+                } else if a.starts_with("--mode=") {
+                    let val = a.slice(7, a.len());
+                    opt_mode.free();
+                    opt_mode = val;
+                    i = i + 1;
+                } else if a.eq("-h") || a.eq("--help") {
+                    print_help();
+                    show_help = true;
+                } else {
+                    eprintln("Error: unknown option:", a.as_str());
+                    parse_err = true;
+                }
+                a.free();
+            }
+
+            if show_help {
+                rc = 0;
+            } else if parse_err {
+                rc = 2;
+            } else if sub.eq("start") && opt_sched.len() == 0 {
+                eprintln("Error: `scxctl start` requires -s <SCHED>");
+                rc = 2;
+            } else if !is_loader_running(state_dir.as_str()) {
+                eprintln("Error: scx_loader is not running");
+                rc = 1;
+            } else {
+                let mut payload = String::from(sub.as_str());
+                payload.push_str("|");
+                payload.push_str(opt_sched.as_str());
+                payload.push_str("|");
+                payload.push_str(opt_mode.as_str());
+                let resp = send_loader_cmd(state_dir.as_str(), payload.as_str());
+                payload.free();
+                rc = handle_response(resp.as_str(), false);
+                resp.free();
+            }
+            opt_mode.free();
+            opt_sched.free();
+        } else {
+            eprintln("Error: unknown command:", sub.as_str());
+            print_help();
+            rc = 2;
+        }
+
+        bin_dir.free();
+        state_dir.free();
+    }
+
+    sub.free();
+    exit(rc);
+}

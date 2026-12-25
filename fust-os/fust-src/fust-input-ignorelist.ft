@@ -1,0 +1,392 @@
+// Fust fust-input-ignorelist — sysfs input enumerator & InputPlumber ignore-YAML generator
+// Implements the non-D-Bus/non-ioctl parts of `bazzite-inputplumber-ignorelist`:
+//   - `list`                Enumerate /sys/class/input/event* (or FUST_INPUT_SYSFS)
+//   - `ignore <ev> [dir]`   Generate 19-custom-<vid>_<pid>.yaml CompositeDevice ignore file
+//   - `validate [dir]`      Validate InputPlumber devices.d/*.yaml configs
+
+extern "C" fn access(path: str, mode: i32) -> i32;
+extern "C" fn strcmp(a: str, b: str) -> i32;
+extern "C" fn exit(code: i32);
+
+fn str_eq(a: str, b: str) -> bool {
+    strcmp(a, b) == 0
+}
+
+fn trim_ws(s_raw: str) -> String {
+    let s = String::from(s_raw);
+    let len = s.len();
+    let mut start: i64 = 0;
+    let mut end: i64 = len;
+    let mut done_start = false;
+    for i in 0..len {
+        if !done_start {
+            let c = s.slice(i, i + 1);
+            if c.eq(" ") || c.eq("\n") || c.eq("\r") || c.eq("\t") {
+                start = i + 1;
+            } else {
+                done_start = true;
+            }
+            c.free();
+        }
+    }
+    let mut done_end = false;
+    let mut j = len - 1;
+    while j >= start && !done_end {
+        let c = s.slice(j, j + 1);
+        if c.eq(" ") || c.eq("\n") || c.eq("\r") || c.eq("\t") {
+            end = j;
+            j = j - 1;
+        } else {
+            done_end = true;
+        }
+        c.free();
+    }
+    let out = if start >= end {
+        String::from("")
+    } else {
+        s.slice(start, end)
+    };
+    s.free();
+    out
+}
+
+fn contains_str(s_raw: str, needle: str) -> bool {
+    let s = String::from(s_raw);
+    let n = String::from(needle);
+    let nlen = n.len();
+    let slen = s.len();
+    n.free();
+    let mut found = false;
+    if nlen == 0 {
+        found = true;
+    } else if nlen <= slen {
+        let limit = slen - nlen + 1;
+        for i in 0..limit {
+            if !found {
+                let sub = s.slice(i, i + nlen);
+                if sub.eq(needle) {
+                    found = true;
+                }
+                sub.free();
+            }
+        }
+    }
+    s.free();
+    found
+}
+
+fn read_trimmed(path: str) -> String {
+    if access(path, 0) != 0 {
+        return String::from("");
+    }
+    let raw = fs_read(path);
+    let t = trim_ws(raw.as_str());
+    raw.free();
+    t
+}
+
+fn is_event_dir(name_raw: str) -> bool {
+    let s = String::from(name_raw);
+    let len = s.len();
+    let mut ok = false;
+    if len >= 6 && s.starts_with("event") {
+        ok = true;
+        for i in 5..len {
+            let c = s.slice(i, i + 1);
+            let cs = c.as_str();
+            let is_digit = str_eq(cs, "0") || str_eq(cs, "1") || str_eq(cs, "2")
+                || str_eq(cs, "3") || str_eq(cs, "4") || str_eq(cs, "5")
+                || str_eq(cs, "6") || str_eq(cs, "7") || str_eq(cs, "8") || str_eq(cs, "9");
+            if !is_digit {
+                ok = false;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    ok
+}
+
+fn is_hex4(s_raw: str) -> bool {
+    let s = String::from(s_raw);
+    let len = s.len();
+    let mut ok = len == 4;
+    if ok {
+        for i in 0..4 {
+            let c = s.slice(i, i + 1);
+            let cs = c.as_str();
+            let is_hex = str_eq(cs, "0") || str_eq(cs, "1") || str_eq(cs, "2") || str_eq(cs, "3")
+                || str_eq(cs, "4") || str_eq(cs, "5") || str_eq(cs, "6") || str_eq(cs, "7")
+                || str_eq(cs, "8") || str_eq(cs, "9") || str_eq(cs, "a") || str_eq(cs, "b")
+                || str_eq(cs, "c") || str_eq(cs, "d") || str_eq(cs, "e") || str_eq(cs, "f")
+                || str_eq(cs, "A") || str_eq(cs, "B") || str_eq(cs, "C") || str_eq(cs, "D")
+                || str_eq(cs, "E") || str_eq(cs, "F");
+            if !is_hex {
+                ok = false;
+            }
+            c.free();
+        }
+    }
+    s.free();
+    ok
+}
+
+fn get_input_sysfs() -> String {
+    let env_dir = env_get("FUST_INPUT_SYSFS");
+    if env_dir.len() > 0 {
+        env_dir
+    } else {
+        env_dir.free();
+        String::from("/sys/class/input")
+    }
+}
+
+fn cmd_list() -> i32 {
+    let root = get_input_sysfs();
+    let mut rc: i32 = 0;
+    if access(root.as_str(), 0) != 0 {
+        eprintln("fust-input-ignorelist: sysfs directory not found:", root.as_str());
+        rc = 1;
+    } else {
+        let listing = fs_list_dir(root.as_str());
+        let llen = listing.len();
+        let mut ls: i64 = 0;
+        let mut count: i64 = 0;
+
+        for i in 0..llen {
+            let c = listing.slice(i, i + 1);
+            if c.eq("\n") {
+                if i > ls {
+                    let name = listing.slice(ls, i);
+                    if is_event_dir(name.as_str()) {
+                        let mut p_vid = String::from(root.as_str());
+                        p_vid.push_str("/");
+                        p_vid.push_str(name.as_str());
+                        p_vid.push_str("/device/id/vendor");
+                        let vid = read_trimmed(p_vid.as_str());
+                        p_vid.free();
+
+                        let mut p_pid = String::from(root.as_str());
+                        p_pid.push_str("/");
+                        p_pid.push_str(name.as_str());
+                        p_pid.push_str("/device/id/product");
+                        let pid = read_trimmed(p_pid.as_str());
+                        p_pid.free();
+
+                        let mut p_name = String::from(root.as_str());
+                        p_name.push_str("/");
+                        p_name.push_str(name.as_str());
+                        p_name.push_str("/device/name");
+                        let dname = read_trimmed(p_name.as_str());
+                        p_name.free();
+
+                        println(name.as_str(), vid.as_str(), pid.as_str(), dname.as_str());
+                        count = count + 1;
+                        vid.free();
+                        pid.free();
+                        dname.free();
+                    }
+                    name.free();
+                }
+                ls = i + 1;
+            }
+            c.free();
+        }
+        listing.free();
+        if count == 0 {
+            println("No event devices found in", root.as_str());
+        }
+    }
+    root.free();
+    rc
+}
+
+fn cmd_ignore(target_raw: str, out_dir_raw: str) -> i32 {
+    let root = get_input_sysfs();
+    let mut p_vid = String::from(root.as_str());
+    p_vid.push_str("/");
+    p_vid.push_str(target_raw);
+    p_vid.push_str("/device/id/vendor");
+
+    let mut p_pid = String::from(root.as_str());
+    p_pid.push_str("/");
+    p_pid.push_str(target_raw);
+    p_pid.push_str("/device/id/product");
+
+    let mut p_name = String::from(root.as_str());
+    p_name.push_str("/");
+    p_name.push_str(target_raw);
+    p_name.push_str("/device/name");
+
+    let vid = read_trimmed(p_vid.as_str());
+    let pid = read_trimmed(p_pid.as_str());
+    let mut dname = read_trimmed(p_name.as_str());
+
+    p_vid.free();
+    p_pid.free();
+    p_name.free();
+    root.free();
+
+    let mut rc: i32 = 0;
+    if !is_hex4(vid.as_str()) || !is_hex4(pid.as_str()) {
+        eprintln("fust-input-ignorelist: invalid or missing vendor/product ID for:", target_raw);
+        rc = 2;
+    } else {
+        if dname.len() == 0 {
+            dname.free();
+            dname = String::from("Custom Controller");
+        }
+
+        let mut out_path = String::from(out_dir_raw);
+        out_path.push_str("/19-custom-");
+        out_path.push_str(vid.as_str());
+        out_path.push_str("_");
+        out_path.push_str(pid.as_str());
+        out_path.push_str(".yaml");
+
+        let mut yaml = String::from("# yaml-language-server: $schema=https://raw.githubusercontent.com/ShadowBlip/InputPlumber/main/rootfs/usr/share/inputplumber/schema/composite_device_v1.json\n");
+        yaml.push_str("version: 1\n");
+        yaml.push_str("kind: CompositeDevice\n");
+        yaml.push_str("name: ");
+        yaml.push_str(dname.as_str());
+        yaml.push_str("\n");
+        yaml.push_str("matches: []\n");
+        yaml.push_str("source_devices:\n");
+        yaml.push_str("  - group: gamepad\n");
+        yaml.push_str("    ignore: true\n");
+        yaml.push_str("    evdev:\n");
+        yaml.push_str("      vendor_id: \"");
+        yaml.push_str(vid.as_str());
+        yaml.push_str("\"\n");
+        yaml.push_str("      product_id: \"");
+        yaml.push_str(pid.as_str());
+        yaml.push_str("\"\n");
+
+        let ok = fs_write(out_path.as_str(), yaml.as_str());
+        yaml.free();
+
+        if !ok {
+            eprintln("fust-input-ignorelist: failed to write:", out_path.as_str());
+            rc = 1;
+        } else {
+            println("Generated:", out_path.as_str());
+        }
+        out_path.free();
+    }
+
+    vid.free();
+    pid.free();
+    dname.free();
+    rc
+}
+
+fn cmd_validate(dir_raw: str) -> i32 {
+    if access(dir_raw, 0) != 0 {
+        eprintln("fust-input-ignorelist: directory not found:", dir_raw);
+        return 1;
+    }
+    let listing = fs_list_dir(dir_raw);
+    let llen = listing.len();
+    let mut ls: i64 = 0;
+    let mut valid_count: i64 = 0;
+    let mut invalid_count: i64 = 0;
+
+    for i in 0..llen {
+        let c = listing.slice(i, i + 1);
+        if c.eq("\n") {
+            if i > ls {
+                let name = listing.slice(ls, i);
+                if contains_str(name.as_str(), ".yaml") {
+                    let mut fpath = String::from(dir_raw);
+                    fpath.push_str("/");
+                    fpath.push_str(name.as_str());
+                    let body = fs_read(fpath.as_str());
+                    let ok = contains_str(body.as_str(), "version: 1")
+                        && contains_str(body.as_str(), "kind: CompositeDevice")
+                        && contains_str(body.as_str(), "name:")
+                        && contains_str(body.as_str(), "source_devices:");
+                    body.free();
+                    if ok {
+                        println("OK:", fpath.as_str());
+                        valid_count = valid_count + 1;
+                    } else {
+                        eprintln("INVALID:", fpath.as_str());
+                        invalid_count = invalid_count + 1;
+                    }
+                    fpath.free();
+                }
+                name.free();
+            }
+            ls = i + 1;
+        }
+        c.free();
+    }
+    listing.free();
+
+    println("Validated:", valid_count, "valid,", invalid_count, "invalid");
+    if invalid_count > 0 { 1 } else { 0 }
+}
+
+fn print_help() {
+    println("fust-input-ignorelist 0.1.0 - InputPlumber sysfs & ignorelist YAML helper");
+    println("Usage:");
+    println("  fust-input-ignorelist list                   List /sys/class/input/event* devices");
+    println("  fust-input-ignorelist ignore <eventN> [dir]  Write 19-custom-<vid>_<pid>.yaml");
+    println("  fust-input-ignorelist validate [dir]         Validate CompositeDevice YAML files");
+    println("  fust-input-ignorelist --help | -h            Show this help");
+    println("  fust-input-ignorelist --version | -V         Show version");
+}
+
+fn main() {
+    let nargs = arg_count();
+    if nargs < 2 {
+        print_help();
+        exit(0);
+    }
+
+    let sub = arg_get(1);
+    let sub_s = sub.as_str();
+    if str_eq(sub_s, "--help") || str_eq(sub_s, "-h") || str_eq(sub_s, "help") {
+        sub.free();
+        print_help();
+        exit(0);
+    } else if str_eq(sub_s, "--version") || str_eq(sub_s, "-V") || str_eq(sub_s, "version") {
+        sub.free();
+        println("fust-input-ignorelist 0.1.0");
+        exit(0);
+    } else if str_eq(sub_s, "list") {
+        sub.free();
+        let rc = cmd_list();
+        exit(rc);
+    } else if str_eq(sub_s, "ignore") {
+        sub.free();
+        if nargs < 3 {
+            eprintln("fust-input-ignorelist ignore: missing <eventN>");
+            exit(2);
+        }
+        let ev = arg_get(2);
+        let dir = if nargs >= 4 {
+            arg_get(3)
+        } else {
+            String::from("/etc/inputplumber/devices.d")
+        };
+        let rc = cmd_ignore(ev.as_str(), dir.as_str());
+        ev.free();
+        dir.free();
+        exit(rc);
+    } else if str_eq(sub_s, "validate") {
+        sub.free();
+        let dir = if nargs >= 3 {
+            arg_get(2)
+        } else {
+            String::from("/etc/inputplumber/devices.d")
+        };
+        let rc = cmd_validate(dir.as_str());
+        dir.free();
+        exit(rc);
+    } else {
+        eprintln("fust-input-ignorelist: unknown command:", sub_s);
+        sub.free();
+        exit(2);
+    }
+}

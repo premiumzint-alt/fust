@@ -78,9 +78,13 @@ declare -A FT_TARGETS=(
     ["fust-edit.ft"]="fust-edit"
     ["fust-just.ft"]="fust-just"
     ["fust-cli-tools.ft"]="fust-cli"
+    ["fust-cardwire.ft"]="fust-cardwire"
+    ["fust-input-ignorelist.ft"]="fust-input-ignorelist"
+    ["fust-scxctl.ft"]="fust-scxctl"
+    ["fust-scx-loader.ft"]="fust-scx-loader"
 )
 
-echo "==> Compiling 4 Fust OS binaries..."
+echo "==> Compiling ${#FT_TARGETS[@]} Fust OS binaries..."
 for src_name in "${!FT_TARGETS[@]}"; do
     out_name="${FT_TARGETS[${src_name}]}"
     src_path="${FUST_SRC_DIR}/${src_name}"

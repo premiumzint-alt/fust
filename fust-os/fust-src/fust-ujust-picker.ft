@@ -1,9 +1,11 @@
 // Fust ujust-picker — replaces Rust bazzite-ujust-picker (/usr/bin/ujust-picker)
-// Parses /usr/share/ublue-os/just/*.just and ~/.justfile using fs_list_dir/fs_read,
-// supports --help, --list, <recipe>, and interactive wofi/terminal selection.
+// Parses /usr/share/ublue-os/just/*.just (or $FUST_JUST_DIR) and ~/.justfile,
+// supports --help, --list, <recipe>, and interactive kdialog/zenity/terminal selection.
 
 extern "C" fn access(path: str, mode: i32) -> i32;
 extern "C" fn exit(code: i32);
+extern "C" fn getpid() -> i32;
+extern "C" fn unlink(path: str) -> i32;
 
 fn ends_with(s_raw: str, suffix: str) -> bool {
     let s = String::from(s_raw);
@@ -91,6 +93,27 @@ fn trim_line(line_raw: str) -> String {
     out
 }
 
+fn is_valid_recipe_name(name_raw: str) -> bool {
+    let name = String::from(name_raw);
+    let nlen = name.len();
+    let mut ok = nlen > 0;
+    if ok && name.starts_with("_") {
+        ok = false;
+    }
+    let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    for i in 0..nlen {
+        if ok {
+            let c = name.slice(i, i + 1);
+            if !contains_str(allowed, c.as_str()) {
+                ok = false;
+            }
+            c.free();
+        }
+    }
+    name.free();
+    ok
+}
+
 fn parse_recipe_name(line_raw: str) -> String {
     let line = String::from(line_raw);
     let mut out = String::new();
@@ -102,8 +125,8 @@ fn parse_recipe_name(line_raw: str) -> String {
         || line.starts_with("alias ")
         || line.starts_with("export ")
         || line.starts_with("set ")
-        || line.starts_with("import ")
-        || line.starts_with("mod ")
+        || line.starts_with("import")
+        || line.starts_with("mod")
         || contains_str(line.as_str(), ":=");
 
     if !skip {
@@ -113,13 +136,18 @@ fn parse_recipe_name(line_raw: str) -> String {
             let trimmed = trim_line(head.as_str());
             head.free();
             let sp = find_char(trimmed.as_str(), " ");
+            let mut candidate = String::new();
             if sp > 0 {
                 let part = trimmed.slice(0, sp);
-                out.push_str(part.as_str());
+                candidate.push_str(part.as_str());
                 part.free();
             } else {
-                out.push_str(trimmed.as_str());
+                candidate.push_str(trimmed.as_str());
             }
+            if is_valid_recipe_name(candidate.as_str()) {
+                out.push_str(candidate.as_str());
+            }
+            candidate.free();
             trimmed.free();
         }
     }
@@ -153,73 +181,88 @@ fn has_recipe(recipes_raw: str, name: str) -> bool {
 
 fn collect_recipes_from_file(path: str, existing: str) -> String {
     let mut recipes = String::from(existing);
-    let content = fs_read(path);
-    let clen = content.len();
-    let mut pos = 0;
-    while pos < clen {
-        let rest = content.slice(pos, clen);
-        let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = clen;
-        if nl >= 0 {
-            line_end = pos + nl;
-        }
-        rest.free();
-        let raw_line = content.slice(pos, line_end);
-        let rlen = raw_line.len();
-        let mut clean_line = String::new();
-        if rlen > 0 {
-            let last = raw_line.slice(rlen - 1, rlen);
-            if last.eq("\r") {
-                clean_line = raw_line.slice(0, rlen - 1);
-            } else {
-                clean_line = raw_line.slice(0, rlen);
+    if access(path, 4) == 0 {
+        let content = fs_read(path);
+        let clen = content.len();
+        let mut pos = 0;
+        let mut is_private = false;
+        while pos < clen {
+            let rest = content.slice(pos, clen);
+            let nl = find_char(rest.as_str(), "\n");
+            let mut line_end = clen;
+            if nl >= 0 {
+                line_end = pos + nl;
             }
-            last.free();
-        }
-        raw_line.free();
-        let name = parse_recipe_name(clean_line.as_str());
-        clean_line.free();
-        if name.len() > 0 {
-            if !has_recipe(recipes.as_str(), name.as_str()) {
-                recipes.push_str(name.as_str());
-                recipes.push_str("\n");
+            rest.free();
+            let raw_line = content.slice(pos, line_end);
+            let is_indented = raw_line.starts_with(" ") || raw_line.starts_with("\t");
+            if !is_indented {
+                let trimmed = trim_line(raw_line.as_str());
+                if trimmed.starts_with("[") {
+                    if contains_str(trimmed.as_str(), "private") {
+                        is_private = true;
+                    }
+                } else if trimmed.len() > 0 && !trimmed.starts_with("#") {
+                    let name = parse_recipe_name(trimmed.as_str());
+                    if name.len() > 0 {
+                        if !is_private && !has_recipe(recipes.as_str(), name.as_str()) {
+                            recipes.push_str(name.as_str());
+                            recipes.push_str("\n");
+                        }
+                        is_private = false;
+                    } else {
+                        is_private = false;
+                    }
+                    name.free();
+                }
+                trimmed.free();
             }
+            raw_line.free();
+            pos = line_end + 1;
         }
-        name.free();
-        pos = line_end + 1;
+        content.free();
     }
-    content.free();
     recipes
 }
 
 fn collect_all_recipes() -> String {
     let mut recipes = String::new();
-    let just_dir = "/usr/share/ublue-os/just";
-    let entries = fs_list_dir(just_dir);
-    let elen = entries.len();
-    let mut pos = 0;
-    while pos < elen {
-        let rest = entries.slice(pos, elen);
-        let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = elen;
-        if nl >= 0 {
-            line_end = pos + nl;
-        }
-        rest.free();
-        let fname = entries.slice(pos, line_end);
-        if ends_with(fname.as_str(), ".just") {
-            let mut full_path = String::from(just_dir);
-            full_path.push_str("/");
-            full_path.push_str(fname.as_str());
-            let next = collect_recipes_from_file(full_path.as_str(), recipes.as_str());
-            recipes.free();
-            recipes = next;
-            full_path.free();
-        }
-        fname.free();
-        pos = line_end + 1;
+    let custom_dir = env_get("FUST_JUST_DIR");
+    let mut just_dir = String::from("/usr/share/ublue-os/just");
+    if custom_dir.len() > 0 {
+        just_dir.free();
+        just_dir = custom_dir.slice(0, custom_dir.len());
     }
-    entries.free();
+    custom_dir.free();
+
+    if access(just_dir.as_str(), 4) == 0 {
+        let entries = fs_list_dir(just_dir.as_str());
+        let elen = entries.len();
+        let mut pos = 0;
+        while pos < elen {
+            let rest = entries.slice(pos, elen);
+            let nl = find_char(rest.as_str(), "\n");
+            let mut line_end = elen;
+            if nl >= 0 {
+                line_end = pos + nl;
+            }
+            rest.free();
+            let fname = entries.slice(pos, line_end);
+            if ends_with(fname.as_str(), ".just") {
+                let mut full_path = String::from(just_dir.as_str());
+                full_path.push_str("/");
+                full_path.push_str(fname.as_str());
+                let next = collect_recipes_from_file(full_path.as_str(), recipes.as_str());
+                recipes.free();
+                recipes = next;
+                full_path.free();
+            }
+            fname.free();
+            pos = line_end + 1;
+        }
+        entries.free();
+    }
+    just_dir.free();
 
     let home = env_get("HOME");
     if home.len() > 0 {
@@ -235,17 +278,27 @@ fn collect_all_recipes() -> String {
 }
 
 fn run_ujust(recipe: str) -> i32 {
-    let mut cmd = String::from("ujust ");
+    let ujust_env = env_get("UJUST_BIN");
+    let mut bin = String::from("ujust");
+    if ujust_env.len() > 0 {
+        bin.free();
+        bin = ujust_env.slice(0, ujust_env.len());
+    }
+    ujust_env.free();
+
+    let mut cmd = String::from(bin.as_str());
+    cmd.push_str(" ");
     cmd.push_str(recipe);
     let rc = exec_status(cmd.as_str());
     cmd.free();
+    bin.free();
     rc
 }
 
 fn print_help() {
     println("ujust-picker (Fust replacement for bazzite-ujust-picker)");
     println("Usage:");
-    println("  ujust-picker              Interactive recipe picker (wofi on Wayland, terminal menu otherwise)");
+    println("  ujust-picker              Interactive recipe picker (kdialog/zenity on GUI, terminal menu fallback)");
     println("  ujust-picker --list       List discovered ujust recipes");
     println("  ujust-picker --help       Show this help message");
     println("  ujust-picker <recipe>     Run `ujust <recipe>` directly");
@@ -337,6 +390,117 @@ fn parse_positive_int(s_raw: str) -> i64 {
     val
 }
 
+fn has_command(cmd: str) -> bool {
+    let mut check = String::from("command -v ");
+    check.push_str(cmd);
+    check.push_str(" >/dev/null 2>&1");
+    let rc = exec_status(check.as_str());
+    check.free();
+    rc == 0
+}
+
+fn int_to_string(n_in: i32) -> String {
+    let mut n: i32 = n_in;
+    if n == 0 {
+        return String::from("0");
+    }
+    let mut neg = false;
+    if n < 0 {
+        neg = true;
+        n = -n;
+    }
+    let mut rev = String::new();
+    while n > 0 {
+        let d = n % 10;
+        if d == 0 { rev.push_str("0"); }
+        else if d == 1 { rev.push_str("1"); }
+        else if d == 2 { rev.push_str("2"); }
+        else if d == 3 { rev.push_str("3"); }
+        else if d == 4 { rev.push_str("4"); }
+        else if d == 5 { rev.push_str("5"); }
+        else if d == 6 { rev.push_str("6"); }
+        else if d == 7 { rev.push_str("7"); }
+        else if d == 8 { rev.push_str("8"); }
+        else { rev.push_str("9"); }
+        n = n / 10;
+    }
+    let mut out = String::new();
+    if neg {
+        out.push_str("-");
+    }
+    let rlen = rev.len();
+    let mut i = rlen - 1;
+    while i >= 0 {
+        let c = rev.slice(i, i + 1);
+        out.push_str(c.as_str());
+        c.free();
+        i = i - 1;
+    }
+    rev.free();
+    out
+}
+
+fn try_gui_picker(tool: str, recipes_raw: str, total: i64) -> String {
+    // Returns: "__CANCEL__" on user cancel, "__UNAVAIL__" on error, or chosen recipe name
+    let pid_s = int_to_string(getpid());
+    let mut out_tmp = String::from("/tmp/.fust-ujust-picker-choice-");
+    out_tmp.push_str(pid_s.as_str());
+    pid_s.free();
+
+    let t = String::from(tool);
+    let is_kdialog = t.eq("kdialog");
+    t.free();
+
+    let mut cmd = String::new();
+    if is_kdialog {
+        cmd.push_str("kdialog --title 'ujust-picker' --menu 'Select a ujust recipe:'");
+        for i in 0..total {
+            let r = get_recipe_at(recipes_raw, i);
+            cmd.push_str(" '");
+            cmd.push_str(r.as_str());
+            cmd.push_str("' '");
+            cmd.push_str(r.as_str());
+            cmd.push_str("'");
+            r.free();
+        }
+    } else {
+        cmd.push_str("zenity --list --title='ujust-picker' --text='Select a ujust recipe:' --column='Recipe'");
+        for i in 0..total {
+            let r = get_recipe_at(recipes_raw, i);
+            cmd.push_str(" '");
+            cmd.push_str(r.as_str());
+            cmd.push_str("'");
+            r.free();
+        }
+    }
+    cmd.push_str(" > '");
+    cmd.push_str(out_tmp.as_str());
+    cmd.push_str("' 2>/dev/null");
+
+    let rc = exec_status(cmd.as_str());
+    cmd.free();
+
+    let mut result = String::from("__UNAVAIL__");
+    if rc == 0 {
+        let raw = fs_read(out_tmp.as_str());
+        let trimmed = trim_line(raw.as_str());
+        raw.free();
+        result.free();
+        if trimmed.len() > 0 {
+            result = trimmed.slice(0, trimmed.len());
+        } else {
+            result = String::from("__CANCEL__");
+        }
+        trimmed.free();
+    } else if rc == 1 {
+        result.free();
+        result = String::from("__CANCEL__");
+    }
+    unlink(out_tmp.as_str());
+    out_tmp.free();
+    result
+}
+
 fn main() {
     let nargs = arg_count();
     if nargs >= 2 {
@@ -367,23 +531,40 @@ fn main() {
         rc = 1;
     } else {
         let wayland = env_get("WAYLAND_DISPLAY");
-        let use_wofi = wayland.len() > 0 && access("/usr/bin/wofi", 1) == 0;
+        let x11 = env_get("DISPLAY");
+        let no_gui = env_get("FUST_PICKER_NO_GUI");
+        let has_gui = (wayland.len() > 0 || x11.len() > 0) && no_gui.len() == 0;
         wayland.free();
+        x11.free();
+        no_gui.free();
 
-        if use_wofi {
-            let list_tmp = "/tmp/.fust-ujust-picker-list";
-            let out_tmp = "/tmp/.fust-ujust-picker-choice";
-            fs_write(list_tmp, recipes.as_str());
-            let rc_wofi = exec_status("wofi --dmenu --prompt 'ujust recipe:' < /tmp/.fust-ujust-picker-list > /tmp/.fust-ujust-picker-choice");
-            let raw_choice = fs_read(out_tmp);
-            let choice = trim_line(raw_choice.as_str());
-            raw_choice.free();
-            exec_status("rm -f /tmp/.fust-ujust-picker-list /tmp/.fust-ujust-picker-choice");
-            if rc_wofi == 0 && choice.len() > 0 {
-                rc = run_ujust(choice.as_str());
+        let mut gui_done = false;
+        if has_gui {
+            if has_command("kdialog") {
+                let res = try_gui_picker("kdialog", recipes.as_str(), total);
+                if res.eq("__CANCEL__") {
+                    rc = 0;
+                    gui_done = true;
+                } else if !res.eq("__UNAVAIL__") {
+                    rc = run_ujust(res.as_str());
+                    gui_done = true;
+                }
+                res.free();
             }
-            choice.free();
-        } else {
+            if !gui_done && has_command("zenity") {
+                let res = try_gui_picker("zenity", recipes.as_str(), total);
+                if res.eq("__CANCEL__") {
+                    rc = 0;
+                    gui_done = true;
+                } else if !res.eq("__UNAVAIL__") {
+                    rc = run_ujust(res.as_str());
+                    gui_done = true;
+                }
+                res.free();
+            }
+        }
+
+        if !gui_done {
             println("=== Bazzite ujust-picker ===");
             for i in 0..total {
                 let r = get_recipe_at(recipes.as_str(), i);

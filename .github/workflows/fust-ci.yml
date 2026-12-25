@@ -1,0 +1,182 @@
+name: Fust CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fust-ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  IMAGE_TAG: localhost/fust-os:ci
+jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: cargo test
+
+  fust-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Compile Fust OS tools
+        run: bash fust-os/scripts/build-fust-bazzite.sh --compile-only
+      - name: Run fust-tools tests
+        run: |
+          if [ -f fust-os/tests/fust-tools.sh ]; then
+            bash fust-os/tests/fust-tools.sh
+          else
+            echo "fust-os/tests/fust-tools.sh not present, skipping"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fust-bin
+          path: fust-os/build/fust-bin
+          if-no-files-found: error
+
+  image:
+    needs: fust-tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h /
+      - uses: actions/download-artifact@v4
+        with:
+          name: fust-bin
+          path: fust-os/fust-bin
+      - run: chmod +x fust-os/fust-bin/* && ls -l fust-os/fust-bin
+      - name: Build image (rootful podman)
+        working-directory: fust-os
+        run: |
+          command -v podman >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends podman)
+          sudo podman build -f Containerfile -t "$IMAGE_TAG" \
+            --build-arg BUILD_DECK=FALSE --build-arg BUILD_NVIDIA=FALSE --build-arg BUILD_DX=FALSE \
+            .
+      - name: bootc container lint
+        run: sudo podman run --rm "$IMAGE_TAG" bootc container lint
+      - name: Check Fust tools in image
+        run: |
+          sudo podman run --rm "$IMAGE_TAG" bash -c 'which fust ujust-picker fust-edit fust-just fust-cli'
+          if sudo podman run --rm "$IMAGE_TAG" rpm -q msedit; then
+            echo "msedit must not be installed"; exit 1
+          fi
+      - name: Save image for later jobs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo podman save -o /tmp/fust-os.tar "$IMAGE_TAG"
+          sudo chown "$USER" /tmp/fust-os.tar
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: fust-os-image
+          path: /tmp/fust-os.tar
+          compression-level: 0
+          retention-days: 1
+
+  iso:
+    if: github.event_name == 'workflow_dispatch'
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/download-artifact@v4
+        with:
+          name: fust-os-image
+          path: /tmp
+      - name: Load image into rootful podman storage
+        run: sudo podman load -i /tmp/fust-os.tar && rm /tmp/fust-os.tar
+      - name: Build ISO and qcow2 with bootc-image-builder
+        run: |
+          mkdir -p output
+          sudo podman run --rm --privileged --pull=newer \
+            --security-opt label=type:unconfined_t \
+            -v "$PWD/output:/output" \
+            -v /var/lib/containers/storage:/var/lib/containers/storage \
+            quay.io/centos-bootc/bootc-image-builder:latest \
+            --type iso --type qcow2 --local "$IMAGE_TAG"
+          sudo chown -R "$USER" output
+          find output -type f -exec ls -lh {} +
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fust-os-iso
+          path: output/bootiso/*.iso
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fust-os-qcow2
+          path: output/qcow2/disk.qcow2
+          compression-level: 0
+          if-no-files-found: error
+
+  boot-test:
+    if: github.event_name == 'workflow_dispatch'
+    needs: iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fust-os-qcow2
+          path: disk
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf netcat-openbsd
+      - name: Boot headless and capture screenshots
+        run: |
+          mkdir -p shots
+          ACCEL=tcg
+          if [ -w /dev/kvm ]; then ACCEL=kvm; fi
+          echo "Using accel: $ACCEL"
+          CPU=max; [ "$ACCEL" = kvm ] && CPU=host
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/vars.fd 2>/dev/null || cp /usr/share/OVMF/OVMF_VARS.fd /tmp/vars.fd
+          CODE=/usr/share/OVMF/OVMF_CODE_4M.fd; [ -f "$CODE" ] || CODE=/usr/share/OVMF/OVMF_CODE.fd
+          qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu $CPU -smp 2 -m 4096 \
+            -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+            -drive if=pflash,format=raw,file=/tmp/vars.fd \
+            -drive file=disk/disk.qcow2,if=virtio,format=qcow2 \
+            -device virtio-vga -display none \
+            -serial file:shots/serial.log \
+            -monitor unix:/tmp/qmp.sock,server,nowait \
+            -daemonize -pidfile /tmp/qemu.pid
+          # Screenshot every 2 minutes for up to 40 minutes (tcg is slow).
+          for i in $(seq 1 20); do
+            sleep 120
+            echo "screendump shots/shot-$(printf %02d $i).ppm" | nc -U -q1 /tmp/qmp.sock >/dev/null || true
+            tail -n 3 shots/serial.log || true
+            if grep -qiE 'login:|Reached target.*(Graphical|Multi-User)' shots/serial.log; then
+              echo "Boot reached login/target at iteration $i"; sleep 60
+              echo "screendump shots/shot-final.ppm" | nc -U -q1 /tmp/qmp.sock >/dev/null || true
+              sleep 5; break
+            fi
+          done
+          echo "quit" | nc -U -q1 /tmp/qmp.sock >/dev/null || kill "$(cat /tmp/qemu.pid)" || true
+          for f in shots/*.ppm; do [ -f "$f" ] && (convert "$f" "${f%.ppm}.png" 2>/dev/null || true); done
+          ls -l shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-test-shots
+          path: shots
+          if-no-files-found: warn

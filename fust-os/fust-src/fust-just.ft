@@ -1,9 +1,22 @@
-// Fust fust-just — .just recipe inspector & runner (/usr/bin/fust-just)
-// Supports --help, --list, --show <recipe>, and <recipe> execution.
-// Parses ./Justfile, ./justfile, and /usr/share/ublue-os/just/*.just.
+// Fust fust-just — drop-in Justfile parser & runner for Bazzite .just subset (/usr/bin/fust-just)
+// Supports: -h/--help, -V/--version, -f/--justfile, -d/--working-directory, -l/--list,
+// --summary, -s/--show, --dump, --check, -n/--dry-run, -q/--quiet, <recipe> [args...]
+// Language subset: [group()], [private], [no-exit-message], [positional-arguments],
+// alias, export, variables, backtick ``, {{ }} interpolation, quote(), cache_directory(),
+// parameters with defaults, $ENV parameters, dependencies (bare & parameterized),
+// shebang #!/... recipes, line-by-line recipes with @/- prefixes, import / import?, set options.
 
 extern "C" fn access(path: str, mode: i32) -> i32;
 extern "C" fn exit(code: i32);
+extern "C" fn getpid() -> i32;
+extern "C" fn unlink(path: str) -> i32;
+extern "C" fn chmod(path: str, mode: i32) -> i32;
+extern "C" fn setenv(name: str, value: str, overwrite: i32) -> i32;
+extern "C" fn chdir(path: str) -> i32;
+
+// ============================================================================
+// String & Utility Helpers
+// ============================================================================
 
 fn ends_with(s_raw: str, suffix: str) -> bool {
     let s = String::from(s_raw);
@@ -21,55 +34,46 @@ fn ends_with(s_raw: str, suffix: str) -> bool {
     ok
 }
 
-fn contains_str(s_raw: str, needle: str) -> bool {
+fn find_substr(s_raw: str, needle_raw: str, start_pos: i64) -> i64 {
     let s = String::from(s_raw);
-    let n = String::from(needle);
+    let n = String::from(needle_raw);
+    let slen = s.len();
     let nlen = n.len();
-    let slen = s.len();
-    n.free();
-    let mut found = false;
+    let mut res: i64 = -1;
     if nlen == 0 {
-        found = true;
-    } else if nlen <= slen {
+        res = start_pos;
+    } else if start_pos >= 0 && start_pos + nlen <= slen {
         let limit = slen - nlen + 1;
-        for i in 0..limit {
-            if !found {
-                let sub = s.slice(i, i + nlen);
-                if sub.eq(needle) {
-                    found = true;
-                }
-                sub.free();
-            }
-        }
-    }
-    s.free();
-    found
-}
-
-fn find_char(s_raw: str, ch: str) -> i64 {
-    let s = String::from(s_raw);
-    let slen = s.len();
-    let mut res = -1;
-    for i in 0..slen {
-        if res < 0 {
-            let c = s.slice(i, i + 1);
-            if c.eq(ch) {
+        let mut i = start_pos;
+        while i < limit && res < 0 {
+            let sub = s.slice(i, i + nlen);
+            if sub.eq(needle_raw) {
                 res = i;
             }
-            c.free();
+            sub.free();
+            i = i + 1;
         }
     }
+    n.free();
     s.free();
     res
 }
 
-fn trim_line(line_raw: str) -> String {
-    let line = String::from(line_raw);
-    let slen = line.len();
+fn contains_str(s_raw: str, needle: str) -> bool {
+    find_substr(s_raw, needle, 0) >= 0
+}
+
+fn find_char(s_raw: str, ch: str) -> i64 {
+    find_substr(s_raw, ch, 0)
+}
+
+fn trim_ws(s_raw: str) -> String {
+    let s = String::from(s_raw);
+    let slen = s.len();
     let mut start = 0;
     while start < slen {
-        let c = line.slice(start, start + 1);
-        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r");
+        let c = s.slice(start, start + 1);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
         c.free();
         if !is_ws {
             break;
@@ -78,16 +82,16 @@ fn trim_line(line_raw: str) -> String {
     }
     let mut end = slen;
     while end > start {
-        let c = line.slice(end - 1, end);
-        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r");
+        let c = s.slice(end - 1, end);
+        let is_ws = c.eq(" ") || c.eq("\t") || c.eq("\r") || c.eq("\n");
         c.free();
         if !is_ws {
             break;
         }
         end = end - 1;
     }
-    let out = line.slice(start, end);
-    line.free();
+    let out = s.slice(start, end);
+    s.free();
     out
 }
 
@@ -110,71 +114,762 @@ fn strip_cr(raw: str) -> String {
     out
 }
 
-fn parse_recipe_name(line_raw: str) -> String {
-    let line = String::from(line_raw);
-    let mut out = String::new();
-    let skip = line.len() == 0
-        || line.starts_with(" ")
-        || line.starts_with("\t")
-        || line.starts_with("#")
-        || line.starts_with("[")
-        || line.starts_with("alias ")
-        || line.starts_with("export ")
-        || line.starts_with("set ")
-        || line.starts_with("import ")
-        || line.starts_with("mod ")
-        || contains_str(line.as_str(), ":=");
-
-    if !skip {
-        let colon = find_char(line.as_str(), ":");
-        if colon > 0 {
-            let head = line.slice(0, colon);
-            let trimmed = trim_line(head.as_str());
-            head.free();
-            let sp = find_char(trimmed.as_str(), " ");
-            if sp > 0 {
-                let part = trimmed.slice(0, sp);
-                out.push_str(part.as_str());
-                part.free();
-            } else {
-                out.push_str(trimmed.as_str());
-            }
-            trimmed.free();
-        }
+fn int_to_string(n_in: i32) -> String {
+    let mut n: i32 = n_in;
+    if n == 0 {
+        return String::from("0");
     }
-    line.free();
+    let mut neg = false;
+    if n < 0 {
+        neg = true;
+        n = -n;
+    }
+    let mut rev = String::new();
+    while n > 0 {
+        let d = n % 10;
+        if d == 0 { rev.push_str("0"); }
+        else if d == 1 { rev.push_str("1"); }
+        else if d == 2 { rev.push_str("2"); }
+        else if d == 3 { rev.push_str("3"); }
+        else if d == 4 { rev.push_str("4"); }
+        else if d == 5 { rev.push_str("5"); }
+        else if d == 6 { rev.push_str("6"); }
+        else if d == 7 { rev.push_str("7"); }
+        else if d == 8 { rev.push_str("8"); }
+        else { rev.push_str("9"); }
+        n = n / 10;
+    }
+    let mut out = String::new();
+    if neg {
+        out.push_str("-");
+    }
+    let rlen = rev.len();
+    let mut i = rlen - 1;
+    while i >= 0 {
+        let c = rev.slice(i, i + 1);
+        out.push_str(c.as_str());
+        c.free();
+        i = i - 1;
+    }
+    rev.free();
     out
 }
 
-fn has_recipe(recipes_raw: str, name: str) -> bool {
-    let recipes = String::from(recipes_raw);
-    let rlen = recipes.len();
-    let mut pos = 0;
-    let mut found = false;
-    while pos < rlen && !found {
-        let rest = recipes.slice(pos, rlen);
-        let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = rlen;
-        if nl >= 0 {
-            line_end = pos + nl;
+fn is_ident_char(ch: str) -> bool {
+    contains_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", ch)
+}
+
+fn is_valid_ident(name_raw: str) -> bool {
+    let name = String::from(name_raw);
+    let nlen = name.len();
+    let mut ok = nlen > 0;
+    if ok {
+        let first = name.slice(0, 1);
+        if contains_str("0123456789-", first.as_str()) {
+            ok = false;
         }
-        rest.free();
-        let entry = recipes.slice(pos, line_end);
-        if entry.eq(name) {
-            found = true;
-        }
-        entry.free();
-        pos = line_end + 1;
+        first.free();
     }
-    recipes.free();
+    for i in 0..nlen {
+        if ok {
+            let c = name.slice(i, i + 1);
+            if !is_ident_char(c.as_str()) {
+                ok = false;
+            }
+            c.free();
+        }
+    }
+    name.free();
+    ok
+}
+
+fn dirname_of(path_raw: str) -> String {
+    let path = String::from(path_raw);
+    let plen = path.len();
+    let mut last_slash: i64 = -1;
+    for i in 0..plen {
+        let c = path.slice(i, i + 1);
+        if c.eq("/") {
+            last_slash = i;
+        }
+        c.free();
+    }
+    let mut out = String::from(".");
+    if last_slash == 0 {
+        out.free();
+        out = String::from("/");
+    } else if last_slash > 0 {
+        out.free();
+        out = path.slice(0, last_slash);
+    }
+    path.free();
+    out
+}
+
+fn join_path(dir_raw: str, rel_raw: str) -> String {
+    let rel = String::from(rel_raw);
+    let mut out = String::new();
+    if rel.starts_with("/") {
+        out.push_str(rel.as_str());
+    } else {
+        let d = String::from(dir_raw);
+        if d.eq(".") {
+            out.push_str(rel.as_str());
+        } else {
+            out.push_str(d.as_str());
+            if !ends_with(d.as_str(), "/") {
+                out.push_str("/");
+            }
+            out.push_str(rel.as_str());
+        }
+        d.free();
+    }
+    rel.free();
+    out
+}
+
+fn shell_quote(val_raw: str) -> String {
+    let val = String::from(val_raw);
+    let vlen = val.len();
+    let mut out = String::from("'");
+    for i in 0..vlen {
+        let c = val.slice(i, i + 1);
+        if c.eq("'") {
+            out.push_str("'\\''");
+        } else {
+            out.push_str(c.as_str());
+        }
+        c.free();
+    }
+    out.push_str("'");
+    val.free();
+    out
+}
+
+fn unquote_str(s_raw: str) -> String {
+    let s = trim_ws(s_raw);
+    let slen = s.len();
+    let mut out = String::new();
+    if slen >= 2 && s.starts_with("\"") && ends_with(s.as_str(), "\"") {
+        let mut i = 1;
+        while i < slen - 1 {
+            let c = s.slice(i, i + 1);
+            if c.eq("\\") && i + 1 < slen - 1 {
+                let nxt = s.slice(i + 1, i + 2);
+                if nxt.eq("n") { out.push_str("\n"); }
+                else if nxt.eq("t") { out.push_str("\t"); }
+                else if nxt.eq("r") { out.push_str("\r"); }
+                else if nxt.eq("\\") { out.push_str("\\"); }
+                else if nxt.eq("\"") { out.push_str("\""); }
+                else {
+                    out.push_str("\\");
+                    out.push_str(nxt.as_str());
+                }
+                nxt.free();
+                i = i + 2;
+            } else {
+                out.push_str(c.as_str());
+                i = i + 1;
+            }
+            c.free();
+        }
+    } else if slen >= 2 && s.starts_with("'") && ends_with(s.as_str(), "'") {
+        let inner = s.slice(1, slen - 1);
+        out.push_str(inner.as_str());
+        inner.free();
+    } else {
+        out.push_str(s.as_str());
+    }
+    s.free();
+    out
+}
+
+// ============================================================================
+// Record-Separated Table Helpers (@@R@@ and @@F@@)
+// ============================================================================
+
+fn table_get_field(rec_raw: str, idx: i64) -> String {
+    let rec = String::from(rec_raw);
+    let rlen = rec.len();
+    let sep = "@@F@@";
+    let seplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut cur: i64 = 0;
+    let mut out = String::new();
+    let mut done = false;
+    while pos <= rlen && !done {
+        let next = find_substr(rec.as_str(), sep, pos);
+        let mut end = rlen;
+        if next >= 0 {
+            end = next;
+        }
+        if cur == idx {
+            let sub = rec.slice(pos, end);
+            out.push_str(sub.as_str());
+            sub.free();
+            done = true;
+        }
+        cur = cur + 1;
+        if next < 0 {
+            done = true;
+        } else {
+            pos = next + seplen;
+        }
+    }
+    rec.free();
+    out
+}
+
+fn kv_lookup(table_raw: str, key: str) -> String {
+    let table = String::from(table_raw);
+    let tlen = table.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut out = String::new();
+    let mut found = false;
+    while pos < tlen && !found {
+        let next = find_substr(table.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
+        }
+        if end > pos {
+            let rec = table.slice(pos, end);
+            let k = table_get_field(rec.as_str(), 0);
+            if k.eq(key) {
+                let v = table_get_field(rec.as_str(), 1);
+                out.push_str(v.as_str());
+                v.free();
+                found = true;
+            }
+            k.free();
+            rec.free();
+        }
+        if next < 0 {
+            pos = tlen;
+        } else {
+            pos = next + rseplen;
+        }
+    }
+    table.free();
+    out
+}
+
+fn kv_has(table_raw: str, key: str) -> bool {
+    let table = String::from(table_raw);
+    let tlen = table.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut found = false;
+    while pos < tlen && !found {
+        let next = find_substr(table.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
+        }
+        if end > pos {
+            let rec = table.slice(pos, end);
+            let k = table_get_field(rec.as_str(), 0);
+            if k.eq(key) {
+                found = true;
+            }
+            k.free();
+            rec.free();
+        }
+        if next < 0 {
+            pos = tlen;
+        } else {
+            pos = next + rseplen;
+        }
+    }
+    table.free();
     found
 }
 
-fn collect_recipes_from_file(path: str, existing: str) -> String {
-    let mut recipes = String::from(existing);
+fn kv_set(table_raw: str, key: str, val: str) -> String {
+    let table = String::from(table_raw);
+    let tlen = table.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut out = String::new();
+    let mut pos: i64 = 0;
+    let mut replaced = false;
+    while pos < tlen {
+        let next = find_substr(table.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
+        }
+        if end > pos {
+            let rec = table.slice(pos, end);
+            let k = table_get_field(rec.as_str(), 0);
+            if k.eq(key) {
+                out.push_str(key);
+                out.push_str("@@F@@");
+                out.push_str(val);
+                out.push_str("@@R@@");
+                replaced = true;
+            } else {
+                out.push_str(rec.as_str());
+                out.push_str("@@R@@");
+            }
+            k.free();
+            rec.free();
+        }
+        if next < 0 {
+            pos = tlen;
+        } else {
+            pos = next + rseplen;
+        }
+    }
+    if !replaced {
+        out.push_str(key);
+        out.push_str("@@F@@");
+        out.push_str(val);
+        out.push_str("@@R@@");
+    }
+    table.free();
+    out
+}
+
+// ============================================================================
+// Expression & Interpolation Evaluator
+// ============================================================================
+
+fn run_backtick(cmd_raw: str) -> String {
+    let pid_s = int_to_string(getpid());
+    let mut tmp = String::from("/tmp/.fust-just-bt-");
+    tmp.push_str(pid_s.as_str());
+    pid_s.free();
+
+    let mut sh = String::from(cmd_raw);
+    sh.push_str(" > '");
+    sh.push_str(tmp.as_str());
+    sh.push_str("'");
+    exec_status(sh.as_str());
+    sh.free();
+
+    let out_raw = fs_read(tmp.as_str());
+    unlink(tmp.as_str());
+    tmp.free();
+
+    let mut out = strip_cr(out_raw.as_str());
+    out_raw.free();
+    let olen = out.len();
+    if olen > 0 {
+        let last = out.slice(olen - 1, olen);
+        if last.eq("\n") {
+            let sub = out.slice(0, olen - 1);
+            out.free();
+            out = sub;
+        }
+        last.free();
+    }
+    out
+}
+
+fn eval_atom(atom_raw: str, vars: str, params: str) -> String {
+    let atom = trim_ws(atom_raw);
+    let alen = atom.len();
+    let mut out = String::new();
+
+    if alen == 0 {
+        // empty
+    } else if (atom.starts_with("\"") && ends_with(atom.as_str(), "\""))
+           || (atom.starts_with("'") && ends_with(atom.as_str(), "'")) {
+        let u = unquote_str(atom.as_str());
+        out.push_str(u.as_str());
+        u.free();
+    } else if atom.starts_with("`") && ends_with(atom.as_str(), "`") && alen >= 2 {
+        let cmd = atom.slice(1, alen - 1);
+        let res = run_backtick(cmd.as_str());
+        out.push_str(res.as_str());
+        res.free();
+        cmd.free();
+    } else if atom.starts_with("quote(") && ends_with(atom.as_str(), ")") {
+        let inner = atom.slice(6, alen - 1);
+        let val = eval_expr(inner.as_str(), vars, params);
+        let q = shell_quote(val.as_str());
+        out.push_str(q.as_str());
+        q.free();
+        val.free();
+        inner.free();
+    } else if atom.eq("cache_directory()") {
+        let xdg = env_get("XDG_CACHE_HOME");
+        if xdg.len() > 0 {
+            out.push_str(xdg.as_str());
+        } else {
+            let home = env_get("HOME");
+            out.push_str(home.as_str());
+            out.push_str("/.cache");
+            home.free();
+        }
+        xdg.free();
+    } else if atom.eq("home_directory()") {
+        let home = env_get("HOME");
+        out.push_str(home.as_str());
+        home.free();
+    } else if atom.eq("os()") {
+        out.push_str("linux");
+    } else if atom.eq("arch()") {
+        let a = run_backtick("uname -m");
+        out.push_str(a.as_str());
+        a.free();
+    } else if (atom.starts_with("env_var(") || atom.starts_with("env(")) && ends_with(atom.as_str(), ")") {
+        let lp = find_char(atom.as_str(), "(");
+        let inner = atom.slice(lp + 1, alen - 1);
+        let comma = find_char(inner.as_str(), ",");
+        if comma >= 0 {
+            let k_expr = inner.slice(0, comma);
+            let d_expr = inner.slice(comma + 1, inner.len());
+            let k = eval_expr(k_expr.as_str(), vars, params);
+            let ev = env_get(k.as_str());
+            if ev.len() > 0 {
+                out.push_str(ev.as_str());
+            } else {
+                let d = eval_expr(d_expr.as_str(), vars, params);
+                out.push_str(d.as_str());
+                d.free();
+            }
+            ev.free();
+            k.free();
+            d_expr.free();
+            k_expr.free();
+        } else {
+            let k = eval_expr(inner.as_str(), vars, params);
+            let ev = env_get(k.as_str());
+            out.push_str(ev.as_str());
+            ev.free();
+            k.free();
+        }
+        inner.free();
+    } else if atom.starts_with("env_var_or_default(") && ends_with(atom.as_str(), ")") {
+        let inner = atom.slice(19, alen - 1);
+        let comma = find_char(inner.as_str(), ",");
+        if comma >= 0 {
+            let k_expr = inner.slice(0, comma);
+            let d_expr = inner.slice(comma + 1, inner.len());
+            let k = eval_expr(k_expr.as_str(), vars, params);
+            let ev = env_get(k.as_str());
+            if ev.len() > 0 {
+                out.push_str(ev.as_str());
+            } else {
+                let d = eval_expr(d_expr.as_str(), vars, params);
+                out.push_str(d.as_str());
+                d.free();
+            }
+            ev.free();
+            k.free();
+            d_expr.free();
+            k_expr.free();
+        }
+        inner.free();
+    } else if kv_has(params, atom.as_str()) {
+        let v = kv_lookup(params, atom.as_str());
+        out.push_str(v.as_str());
+        v.free();
+    } else if kv_has(vars, atom.as_str()) {
+        let v = kv_lookup(vars, atom.as_str());
+        out.push_str(v.as_str());
+        v.free();
+    } else {
+        // Fallback for ublue-os standard color vars if file parsed standalone
+        if atom.eq("BOLD") { out.push_str("\\033[1m"); }
+        else if atom.eq("NORMAL") { out.push_str("\\033[0m"); }
+        else if atom.eq("RED") { out.push_str("\\033[31m"); }
+        else if atom.eq("GREEN") { out.push_str("\\033[32m"); }
+        else if atom.eq("YELLOW") { out.push_str("\\033[33m"); }
+        else if atom.eq("BLUE") { out.push_str("\\033[34m"); }
+        else {
+            let ev = env_get(atom.as_str());
+            out.push_str(ev.as_str());
+            ev.free();
+        }
+    }
+    atom.free();
+    out
+}
+
+fn eval_expr(expr_raw: str, vars: str, params: str) -> String {
+    let expr = trim_ws(expr_raw);
+    let elen = expr.len();
+    let mut out = String::new();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut in_bt = false;
+    let mut paren_depth: i64 = 0;
+    let mut seg_start: i64 = 0;
+
+    let mut i: i64 = 0;
+    while i < elen {
+        let c = expr.slice(i, i + 1);
+        if in_dq {
+            if c.eq("\\") && i + 1 < elen {
+                i = i + 2;
+                c.free();
+                continue;
+            } else if c.eq("\"") {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if c.eq("'") {
+                in_sq = false;
+            }
+        } else if in_bt {
+            if c.eq("`") {
+                in_bt = false;
+            }
+        } else {
+            if c.eq("\"") { in_dq = true; }
+            else if c.eq("'") { in_sq = true; }
+            else if c.eq("`") { in_bt = true; }
+            else if c.eq("(") { paren_depth = paren_depth + 1; }
+            else if c.eq(")") && paren_depth > 0 { paren_depth = paren_depth - 1; }
+            else if c.eq("+") && paren_depth == 0 {
+                let seg = expr.slice(seg_start, i);
+                let val = eval_atom(seg.as_str(), vars, params);
+                out.push_str(val.as_str());
+                val.free();
+                seg.free();
+                seg_start = i + 1;
+            }
+        }
+        c.free();
+        i = i + 1;
+    }
+
+    let tail = expr.slice(seg_start, elen);
+    let val = eval_atom(tail.as_str(), vars, params);
+    out.push_str(val.as_str());
+    val.free();
+    tail.free();
+    expr.free();
+    out
+}
+
+fn interpolate_text(text_raw: str, vars: str, params: str) -> String {
+    let text = String::from(text_raw);
+    let tlen = text.len();
+    let mut out = String::new();
+    let mut pos: i64 = 0;
+    while pos < tlen {
+        let open = find_substr(text.as_str(), "{{", pos);
+        if open < 0 {
+            let rest = text.slice(pos, tlen);
+            out.push_str(rest.as_str());
+            rest.free();
+            pos = tlen;
+        } else {
+            let pre = text.slice(pos, open);
+            out.push_str(pre.as_str());
+            pre.free();
+            let close = find_substr(text.as_str(), "}}", open + 2);
+            if close < 0 {
+                let rest = text.slice(open, tlen);
+                out.push_str(rest.as_str());
+                rest.free();
+                pos = tlen;
+            } else {
+                let inner = text.slice(open + 2, close);
+                let val = eval_expr(inner.as_str(), vars, params);
+                out.push_str(val.as_str());
+                val.free();
+                inner.free();
+                pos = close + 2;
+            }
+        }
+    }
+    text.free();
+    out
+}
+
+// ============================================================================
+// Justfile Parser (multi-file with import/import?)
+// ============================================================================
+
+fn parse_attr_group(attr_raw: str) -> String {
+    let mut grp = String::new();
+    let gpos = find_substr(attr_raw, "group(", 0);
+    if gpos >= 0 {
+        let close = find_substr(attr_raw, ")", gpos + 6);
+        if close > gpos + 6 {
+            let s = String::from(attr_raw);
+            let inner = s.slice(gpos + 6, close);
+            let u = unquote_str(inner.as_str());
+            grp.push_str(u.as_str());
+            u.free();
+            inner.free();
+            s.free();
+        }
+    }
+    grp
+}
+
+fn find_top_level_colon(line_raw: str) -> i64 {
+    let line = String::from(line_raw);
+    let llen = line.len();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut res: i64 = -1;
+    let mut i: i64 = 0;
+    while i < llen && res < 0 {
+        let c = line.slice(i, i + 1);
+        if in_dq {
+            if c.eq("\\") && i + 1 < llen {
+                i = i + 2;
+                c.free();
+                continue;
+            } else if c.eq("\"") {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if c.eq("'") {
+                in_sq = false;
+            }
+        } else {
+            if c.eq("\"") { in_dq = true; }
+            else if c.eq("'") { in_sq = true; }
+            else if c.eq(":") {
+                let mut is_assign = false;
+                if i + 1 < llen {
+                    let nxt = line.slice(i + 1, i + 2);
+                    if nxt.eq("=") {
+                        is_assign = true;
+                    }
+                    nxt.free();
+                }
+                if !is_assign {
+                    res = i;
+                }
+            }
+        }
+        c.free();
+        i = i + 1;
+    }
+    line.free();
+    res
+}
+
+fn parse_recipe_header_name(head_raw: str) -> String {
+    let head = trim_ws(head_raw);
+    let hlen = head.len();
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    let mut done = false;
+    while i < hlen && !done {
+        let c = head.slice(i, i + 1);
+        if c.eq(" ") || c.eq("\t") {
+            done = true;
+        } else {
+            out.push_str(c.as_str());
+        }
+        c.free();
+        i = i + 1;
+    }
+    head.free();
+    out
+}
+
+fn parse_recipe_header_params(head_raw: str) -> String {
+    let head = trim_ws(head_raw);
+    let hlen = head.len();
+    let mut out = String::new();
+    let mut i: i64 = 0;
+    while i < hlen {
+        let c = head.slice(i, i + 1);
+        let is_ws = c.eq(" ") || c.eq("\t");
+        c.free();
+        if is_ws {
+            break;
+        }
+        i = i + 1;
+    }
+    if i < hlen {
+        let rest = head.slice(i, hlen);
+        let trimmed = trim_ws(rest.as_str());
+        out.push_str(trimmed.as_str());
+        trimmed.free();
+        rest.free();
+    }
+    head.free();
+    out
+}
+
+// State struct simulated with globals or passed Strings:
+// We pass `state`? Even cleaner: store parsed recipes/vars/aliases/flags in a single
+// state or pass them? Let's write `parse_file_into` returning updated strings via
+// a small wrapper, or since Fust has `struct`, let's check if `struct` works!
+// Wait: in Fust, structs with `String` fields are non-copy. Passing 4 `String`s or
+// returning a `JustState` struct is super clean! Let's just use `struct JustState`!
+
+// flags[0]=set_quiet, flags[1]=set_pos_args, flags[2]=set_export, flags[3]=errors
+
+fn add_recipe_to_state(
+    recipes_raw: str,
+    name: str,
+    params_s: str,
+    deps_s: str,
+    body_s: str,
+    is_priv: bool,
+    is_pos: bool,
+    group_s: str,
+    raw_block: str
+) -> String {
+    let mut out = String::from(recipes_raw);
+    out.push_str(name);
+    out.push_str("@@F@@");
+    out.push_str(params_s);
+    out.push_str("@@F@@");
+    out.push_str(deps_s);
+    out.push_str("@@F@@");
+    out.push_str(body_s);
+    out.push_str("@@F@@");
+    if is_priv { out.push_str("1"); } else { out.push_str("0"); }
+    out.push_str("@@F@@");
+    if is_pos { out.push_str("1"); } else { out.push_str("0"); }
+    out.push_str("@@F@@");
+    out.push_str(group_s);
+    out.push_str("@@F@@");
+    out.push_str(raw_block);
+    out.push_str("@@R@@");
+    out
+}
+
+fn parse_just_file(
+    path: str,
+    inout vars: String,
+    inout aliases: String,
+    inout recipes: String,
+    inout visited: String,
+    inout errors: i64
+) {
+    let mut marker = String::from("|");
+    marker.push_str(path);
+    marker.push_str("|");
+    let already = contains_str(visited.as_str(), marker.as_str());
+    if !already {
+        visited.push_str(marker.as_str());
+    }
+    marker.free();
+
+    if !already && access(path, 4) != 0 {
+        eprintln("error: cannot read justfile:", path);
+        errors = errors + 1;
+    }
+
+    if !already && access(path, 4) == 0 {
     let content = fs_read(path);
     let clen = content.len();
-    let mut pos = 0;
+    let dir = dirname_of(path);
+
+    let mut pos: i64 = 0;
+    let mut lineno: i64 = 0;
+    let mut pending_priv = false;
+    let mut pending_pos = false;
+    let mut pending_group = String::new();
+
     while pos < clen {
         let rest = content.slice(pos, clen);
         let nl = find_char(rest.as_str(), "\n");
@@ -183,252 +878,1074 @@ fn collect_recipes_from_file(path: str, existing: str) -> String {
             line_end = pos + nl;
         }
         rest.free();
-        let raw_line = content.slice(pos, line_end);
-        let clean_line = strip_cr(raw_line.as_str());
-        raw_line.free();
-        let name = parse_recipe_name(clean_line.as_str());
-        clean_line.free();
-        if name.len() > 0 {
-            if !has_recipe(recipes.as_str(), name.as_str()) {
-                recipes.push_str(name.as_str());
-                recipes.push_str("\n");
+        let raw0 = content.slice(pos, line_end);
+        let mut line = strip_cr(raw0.as_str());
+        raw0.free();
+        lineno = lineno + 1;
+        pos = line_end + 1;
+
+        // Handle top-level line continuation `\`
+        while ends_with(line.as_str(), "\\") && pos < clen && !line.starts_with(" ") && !line.starts_with("\t") && !line.starts_with("#") {
+            let trimmed_part = line.slice(0, line.len() - 1);
+            let rest2 = content.slice(pos, clen);
+            let nl2 = find_char(rest2.as_str(), "\n");
+            let mut le2 = clen;
+            if nl2 >= 0 {
+                le2 = pos + nl2;
             }
+            rest2.free();
+            let raw_next = content.slice(pos, le2);
+            let clean_next = strip_cr(raw_next.as_str());
+            raw_next.free();
+            let mut combined = String::from(trimmed_part.as_str());
+            combined.push_str(" ");
+            let t_next = trim_ws(clean_next.as_str());
+            combined.push_str(t_next.as_str());
+            t_next.free();
+            clean_next.free();
+            trimmed_part.free();
+            line.free();
+            line = combined;
+            lineno = lineno + 1;
+            pos = le2 + 1;
         }
-        name.free();
-        pos = line_end + 1;
+
+        let trimmed = trim_ws(line.as_str());
+
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            // Blank or comment line; keep pending attributes only if comment?
+            // In just, comments precede attributes, or attributes precede recipe.
+        } else if line.starts_with(" ") || line.starts_with("\t") {
+            // Stray indented line outside recipe
+            eprintln(path, ":", lineno, ": error: unexpected indented line");
+            errors = errors + 1;
+        } else if trimmed.starts_with("[") && ends_with(trimmed.as_str(), "]") {
+            if contains_str(trimmed.as_str(), "private") {
+                pending_priv = true;
+            }
+            if contains_str(trimmed.as_str(), "positional-arguments") {
+                pending_pos = true;
+            }
+            let grp = parse_attr_group(trimmed.as_str());
+            if grp.len() > 0 {
+                pending_group.free();
+                pending_group = grp.slice(0, grp.len());
+            }
+            grp.free();
+        } else if trimmed.starts_with("import ") || trimmed.starts_with("import? ") {
+            let is_opt = trimmed.starts_with("import? ");
+            let mut arg_start: i64 = 7;
+            if is_opt {
+                arg_start = 8;
+            }
+            let path_expr = trimmed.slice(arg_start, trimmed.len());
+            let rel_path = unquote_str(path_expr.as_str());
+            path_expr.free();
+            let full_imp = join_path(dir.as_str(), rel_path.as_str());
+            rel_path.free();
+            if access(full_imp.as_str(), 4) == 0 {
+                parse_just_file(full_imp.as_str(), vars, aliases, recipes, visited, errors);
+            } else if !is_opt {
+                eprintln(path, ":", lineno, ": error: missing import:", full_imp.as_str());
+                errors = errors + 1;
+            }
+            full_imp.free();
+            pending_priv = false;
+            pending_pos = false;
+            pending_group.free();
+            pending_group = String::new();
+        } else if trimmed.starts_with("set ") {
+            if contains_str(trimmed.as_str(), "quiet") && !contains_str(trimmed.as_str(), "false") {
+                let nv = kv_set(vars.as_str(), "__SET_QUIET__", "1");
+                vars.free();
+                vars = nv;
+            }
+            if contains_str(trimmed.as_str(), "positional-arguments") && !contains_str(trimmed.as_str(), "false") {
+                let nv = kv_set(vars.as_str(), "__SET_POS__", "1");
+                vars.free();
+                vars = nv;
+            }
+            if contains_str(trimmed.as_str(), "export") && !contains_str(trimmed.as_str(), "false") {
+                let nv = kv_set(vars.as_str(), "__SET_EXPORT__", "1");
+                vars.free();
+                vars = nv;
+            }
+            pending_priv = false;
+            pending_pos = false;
+            pending_group.free();
+            pending_group = String::new();
+        } else if trimmed.starts_with("alias ") {
+            let eq = find_substr(trimmed.as_str(), ":=", 6);
+            if eq > 6 {
+                let lhs = trimmed.slice(6, eq);
+                let rhs = trimmed.slice(eq + 2, trimmed.len());
+                let aname = trim_ws(lhs.as_str());
+                let tname = trim_ws(rhs.as_str());
+                let next_al = kv_set(aliases.as_str(), aname.as_str(), tname.as_str());
+                aliases.free();
+                aliases = next_al;
+                tname.free();
+                aname.free();
+                rhs.free();
+                lhs.free();
+            }
+            pending_priv = false;
+            pending_pos = false;
+            pending_group.free();
+            pending_group = String::new();
+        } else if contains_str(trimmed.as_str(), ":=") {
+            let is_exp = trimmed.starts_with("export ");
+            let mut lhs_start: i64 = 0;
+            if is_exp {
+                lhs_start = 7;
+            }
+            let eq = find_substr(trimmed.as_str(), ":=", lhs_start);
+            if eq > lhs_start {
+                let lhs = trimmed.slice(lhs_start, eq);
+                let rhs = trimmed.slice(eq + 2, trimmed.len());
+                let vname = trim_ws(lhs.as_str());
+                let empty_p = String::new();
+                let val = eval_expr(rhs.as_str(), vars.as_str(), empty_p.as_str());
+                empty_p.free();
+                let next_v = kv_set(vars.as_str(), vname.as_str(), val.as_str());
+                vars.free();
+                vars = next_v;
+                if is_exp || kv_has(vars.as_str(), "__SET_EXPORT__") {
+                    setenv(vname.as_str(), val.as_str(), 1);
+                }
+                val.free();
+                vname.free();
+                rhs.free();
+                lhs.free();
+            }
+            pending_priv = false;
+            pending_pos = false;
+            pending_group.free();
+            pending_group = String::new();
+        } else {
+            let colon = find_top_level_colon(trimmed.as_str());
+            if colon > 0 {
+                let head = trimmed.slice(0, colon);
+                let deps_part = trimmed.slice(colon + 1, trimmed.len());
+                let rname = parse_recipe_header_name(head.as_str());
+                let rparams = parse_recipe_header_params(head.as_str());
+                let rdeps = trim_ws(deps_part.as_str());
+                deps_part.free();
+                head.free();
+
+                if !is_valid_ident(rname.as_str()) {
+                    eprintln(path, ":", lineno, ": error: invalid recipe name:", rname.as_str());
+                    errors = errors + 1;
+                } else {
+                    let mut raw_block = String::from(trimmed.as_str());
+                    raw_block.push_str("\n");
+                    let mut body = String::new();
+                    let mut reading_body = true;
+                    while pos < clen && reading_body {
+                        let r2 = content.slice(pos, clen);
+                        let nl2 = find_char(r2.as_str(), "\n");
+                        let mut le2 = clen;
+                        if nl2 >= 0 {
+                            le2 = pos + nl2;
+                        }
+                        r2.free();
+                        let bline_raw = content.slice(pos, le2);
+                        let bline = strip_cr(bline_raw.as_str());
+                        bline_raw.free();
+                        if bline.len() == 0 {
+                            body.push_str("\n");
+                            raw_block.push_str("\n");
+                            lineno = lineno + 1;
+                            pos = le2 + 1;
+                        } else if bline.starts_with(" ") || bline.starts_with("\t") {
+                            body.push_str(bline.as_str());
+                            body.push_str("\n");
+                            raw_block.push_str(bline.as_str());
+                            raw_block.push_str("\n");
+                            lineno = lineno + 1;
+                            pos = le2 + 1;
+                        } else {
+                            reading_body = false;
+                        }
+                        bline.free();
+                    }
+                    let is_priv = pending_priv || rname.starts_with("_");
+                    let next_rec = add_recipe_to_state(
+                        recipes.as_str(),
+                        rname.as_str(),
+                        rparams.as_str(),
+                        rdeps.as_str(),
+                        body.as_str(),
+                        is_priv,
+                        pending_pos,
+                        pending_group.as_str(),
+                        raw_block.as_str()
+                    );
+                    recipes.free();
+                    recipes = next_rec;
+                    raw_block.free();
+                    body.free();
+                }
+                rdeps.free();
+                rparams.free();
+                rname.free();
+            } else {
+                eprintln(path, ":", lineno, ": error: unexpected syntax:", trimmed.as_str());
+                errors = errors + 1;
+            }
+            pending_priv = false;
+            pending_pos = false;
+            pending_group.free();
+            pending_group = String::new();
+        }
+
+        trimmed.free();
+        line.free();
     }
+
+    pending_group.free();
+    dir.free();
     content.free();
-    recipes
+    }
 }
 
-fn collect_all_recipes() -> String {
-    let mut recipes = String::new();
-    if access("Justfile", 4) == 0 {
-        let next = collect_recipes_from_file("Justfile", recipes.as_str());
-        recipes.free();
-        recipes = next;
-    }
-    if access("justfile", 4) == 0 {
-        let next = collect_recipes_from_file("justfile", recipes.as_str());
-        recipes.free();
-        recipes = next;
-    }
-    let just_dir = "/usr/share/ublue-os/just";
-    let entries = fs_list_dir(just_dir);
-    let elen = entries.len();
-    let mut pos = 0;
-    while pos < elen {
-        let rest = entries.slice(pos, elen);
-        let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = elen;
-        if nl >= 0 {
-            line_end = pos + nl;
-        }
-        rest.free();
-        let fname = entries.slice(pos, line_end);
-        if ends_with(fname.as_str(), ".just") {
-            let mut full_path = String::from(just_dir);
-            full_path.push_str("/");
-            full_path.push_str(fname.as_str());
-            let next = collect_recipes_from_file(full_path.as_str(), recipes.as_str());
-            recipes.free();
-            recipes = next;
-            full_path.free();
-        }
-        fname.free();
-        pos = line_end + 1;
-    }
-    entries.free();
-    recipes
-}
+// ============================================================================
+// Recipe Lookup, Listing, and Execution
+// ============================================================================
 
-fn find_recipe_block_in_file(path: str, target: str) -> String {
-    let mut block = String::new();
-    let content = fs_read(path);
-    let clen = content.len();
-    let mut pos = 0;
-    let mut capturing = false;
-    let mut done = false;
-    while pos < clen && !done {
-        let rest = content.slice(pos, clen);
-        let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = clen;
-        if nl >= 0 {
-            line_end = pos + nl;
+fn find_recipe_record(recipes_raw: str, name: str) -> String {
+    let recipes = String::from(recipes_raw);
+    let tlen = recipes.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut out = String::new();
+    let mut found = false;
+    while pos < tlen && !found {
+        let next = find_substr(recipes.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
         }
-        rest.free();
-        let raw_line = content.slice(pos, line_end);
-        let line = strip_cr(raw_line.as_str());
-        raw_line.free();
-
-        if !capturing {
-            let rname = parse_recipe_name(line.as_str());
-            if rname.eq(target) {
-                capturing = true;
-                block.push_str(line.as_str());
-                block.push_str("\n");
+        if end > pos {
+            let rec = recipes.slice(pos, end);
+            let rname = table_get_field(rec.as_str(), 0);
+            if rname.eq(name) {
+                out.push_str(rec.as_str());
+                found = true;
             }
             rname.free();
+            rec.free();
+        }
+        if next < 0 {
+            pos = tlen;
         } else {
-            if line.len() == 0 {
-                block.push_str("\n");
-            } else if line.starts_with(" ") || line.starts_with("\t") {
-                block.push_str(line.as_str());
-                block.push_str("\n");
-            } else {
-                done = true;
-            }
+            pos = next + rseplen;
         }
-        line.free();
-        pos = line_end + 1;
     }
-    content.free();
-    block
+    recipes.free();
+    out
 }
 
-fn find_recipe_block(target: str) -> String {
-    let mut block = String::new();
-    if access("Justfile", 4) == 0 {
-        block = find_recipe_block_in_file("Justfile", target);
-    }
-    if block.len() == 0 && access("justfile", 4) == 0 {
-        block.free();
-        block = find_recipe_block_in_file("justfile", target);
-    }
-    if block.len() == 0 {
-        let just_dir = "/usr/share/ublue-os/just";
-        let entries = fs_list_dir(just_dir);
-        let elen = entries.len();
-        let mut pos = 0;
-        while pos < elen && block.len() == 0 {
-            let rest = entries.slice(pos, elen);
-            let nl = find_char(rest.as_str(), "\n");
-            let mut line_end = elen;
-            if nl >= 0 {
-                line_end = pos + nl;
+fn first_public_recipe_name(recipes_raw: str) -> String {
+    let recipes = String::from(recipes_raw);
+    let tlen = recipes.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut out = String::new();
+    let mut found = false;
+    while pos < tlen && !found {
+        let next = find_substr(recipes.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
+        }
+        if end > pos {
+            let rec = recipes.slice(pos, end);
+            let priv_f = table_get_field(rec.as_str(), 4);
+            if priv_f.eq("0") {
+                let rname = table_get_field(rec.as_str(), 0);
+                out.push_str(rname.as_str());
+                rname.free();
+                found = true;
             }
-            rest.free();
-            let fname = entries.slice(pos, line_end);
-            if ends_with(fname.as_str(), ".just") {
-                let mut full_path = String::from(just_dir);
-                full_path.push_str("/");
-                full_path.push_str(fname.as_str());
-                let found = find_recipe_block_in_file(full_path.as_str(), target);
-                if found.len() > 0 {
-                    block.free();
-                    block = found;
+            priv_f.free();
+            rec.free();
+        }
+        if next < 0 {
+            pos = tlen;
+        } else {
+            pos = next + rseplen;
+        }
+    }
+    recipes.free();
+    out
+}
+
+fn list_recipes(recipes_raw: str, summary_only: bool) {
+    let recipes_str = String::from(recipes_raw);
+    let tlen = recipes_str.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut first_sum = true;
+    if !summary_only {
+        println("Available recipes:");
+    }
+    while pos < tlen {
+        let next = find_substr(recipes_raw, rsep, pos);
+        let mut end = tlen;
+        if next >= 0 {
+            end = next;
+        }
+        if end > pos {
+            let rec = recipes_str.slice(pos, end);
+            let priv_f = table_get_field(rec.as_str(), 4);
+            if priv_f.eq("0") {
+                let rname = table_get_field(rec.as_str(), 0);
+                if summary_only {
+                    if !first_sum {
+                        print(" ");
+                    }
+                    print(rname.as_str());
+                    first_sum = false;
                 } else {
-                    found.free();
+                    let rparams = table_get_field(rec.as_str(), 1);
+                    let rgroup = table_get_field(rec.as_str(), 6);
+                    if rparams.len() > 0 && rgroup.len() > 0 {
+                        println("   ", rname.as_str(), rparams.as_str(), " # [", rgroup.as_str(), "]");
+                    } else if rparams.len() > 0 {
+                        println("   ", rname.as_str(), rparams.as_str());
+                    } else if rgroup.len() > 0 {
+                        println("   ", rname.as_str(), " # [", rgroup.as_str(), "]");
+                    } else {
+                        println("   ", rname.as_str());
+                    }
+                    rgroup.free();
+                    rparams.free();
                 }
-                full_path.free();
+                rname.free();
             }
-            fname.free();
-            pos = line_end + 1;
+            priv_f.free();
+            rec.free();
         }
-        entries.free();
+        if next < 0 {
+            pos = tlen;
+        } else {
+            pos = next + rseplen;
+        }
     }
-    block
+    if summary_only {
+        println("");
+    }
+    recipes_str.free();
 }
 
-fn exec_recipe_block(block_raw: str) -> i32 {
-    let block = String::from(block_raw);
-    let blen = block.len();
-    let mut pos = 0;
-    let mut first = true;
-    let mut rc: i32 = 0;
-    while pos < blen && rc == 0 {
-        let rest = block.slice(pos, blen);
+fn dedent_body(body_raw: str) -> String {
+    let body = String::from(body_raw);
+    let blen = body.len();
+    let mut min_indent: i64 = 999999;
+    let mut pos: i64 = 0;
+    while pos < blen {
+        let rest = body.slice(pos, blen);
         let nl = find_char(rest.as_str(), "\n");
-        let mut line_end = blen;
+        let mut le = blen;
         if nl >= 0 {
-            line_end = pos + nl;
+            le = pos + nl;
         }
         rest.free();
-        let line = block.slice(pos, line_end);
-        if first {
-            first = false;
+        let line = body.slice(pos, le);
+        let trimmed = trim_ws(line.as_str());
+        if trimmed.len() > 0 {
+            let mut ind: i64 = 0;
+            let llen = line.len();
+            while ind < llen {
+                let c = line.slice(ind, ind + 1);
+                let is_ws = c.eq(" ") || c.eq("\t");
+                c.free();
+                if !is_ws {
+                    break;
+                }
+                ind = ind + 1;
+            }
+            if ind < min_indent {
+                min_indent = ind;
+            }
+        }
+        trimmed.free();
+        line.free();
+        pos = le + 1;
+    }
+    if min_indent == 999999 {
+        min_indent = 0;
+    }
+
+    let mut out = String::new();
+    pos = 0;
+    while pos < blen {
+        let rest = body.slice(pos, blen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut le = blen;
+        if nl >= 0 {
+            le = pos + nl;
+        }
+        rest.free();
+        let line = body.slice(pos, le);
+        if line.len() >= min_indent {
+            let sub = line.slice(min_indent, line.len());
+            out.push_str(sub.as_str());
+            sub.free();
+        }
+        out.push_str("\n");
+        line.free();
+        pos = le + 1;
+    }
+    body.free();
+    out
+}
+
+fn is_shebang_body(dedented_raw: str) -> bool {
+    let body = String::from(dedented_raw);
+    let blen = body.len();
+    let mut pos: i64 = 0;
+    let mut is_sb = false;
+    let mut checked = false;
+    while pos < blen && !checked {
+        let rest = body.slice(pos, blen);
+        let nl = find_char(rest.as_str(), "\n");
+        let mut le = blen;
+        if nl >= 0 {
+            le = pos + nl;
+        }
+        rest.free();
+        let line = body.slice(pos, le);
+        let trimmed = trim_ws(line.as_str());
+        if trimmed.len() > 0 {
+            is_sb = trimmed.starts_with("#!");
+            checked = true;
+        }
+        trimmed.free();
+        line.free();
+        pos = le + 1;
+    }
+    body.free();
+    is_sb
+}
+
+fn split_tokens(s_raw: str) -> String {
+    // Splits space-separated tokens respecting "..." and '...' and (...)
+    let s = trim_ws(s_raw);
+    let slen = s.len();
+    let mut out = String::new();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut pdepth: i64 = 0;
+    let mut cur = String::new();
+    let mut i: i64 = 0;
+    while i < slen {
+        let c = s.slice(i, i + 1);
+        if in_dq {
+            cur.push_str(c.as_str());
+            if c.eq("\\") && i + 1 < slen {
+                let nxt = s.slice(i + 1, i + 2);
+                cur.push_str(nxt.as_str());
+                nxt.free();
+                i = i + 2;
+                c.free();
+                continue;
+            } else if c.eq("\"") {
+                in_dq = false;
+            }
+        } else if in_sq {
+            cur.push_str(c.as_str());
+            if c.eq("'") {
+                in_sq = false;
+            }
         } else {
-            let trimmed = trim_line(line.as_str());
-            if trimmed.len() > 0 && !trimmed.starts_with("#") {
-                if trimmed.starts_with("@") {
-                    let cmd = trimmed.slice(1, trimmed.len());
-                    rc = exec_status(cmd.as_str());
-                    cmd.free();
+            if c.eq("\"") {
+                in_dq = true;
+                cur.push_str(c.as_str());
+            } else if c.eq("'") {
+                in_sq = true;
+                cur.push_str(c.as_str());
+            } else if c.eq("(") {
+                pdepth = pdepth + 1;
+                cur.push_str(c.as_str());
+            } else if c.eq(")") {
+                if pdepth > 0 { pdepth = pdepth - 1; }
+                cur.push_str(c.as_str());
+            } else if (c.eq(" ") || c.eq("\t")) && pdepth == 0 {
+                if cur.len() > 0 {
+                    out.push_str(cur.as_str());
+                    out.push_str("@@R@@");
+                    cur.free();
+                    cur = String::new();
+                }
+            } else {
+                cur.push_str(c.as_str());
+            }
+        }
+        c.free();
+        i = i + 1;
+    }
+    if cur.len() > 0 {
+        out.push_str(cur.as_str());
+        out.push_str("@@R@@");
+    }
+    cur.free();
+    s.free();
+    out
+}
+
+fn count_records(table_raw: str) -> i64 {
+    let table = String::from(table_raw);
+    let tlen = table.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut cnt: i64 = 0;
+    while pos < tlen {
+        let next = find_substr(table.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 { end = next; }
+        if end > pos { cnt = cnt + 1; }
+        if next < 0 { pos = tlen; } else { pos = next + rseplen; }
+    }
+    table.free();
+    cnt
+}
+
+fn get_record_at(table_raw: str, idx: i64) -> String {
+    let table = String::from(table_raw);
+    let tlen = table.len();
+    let rsep = "@@R@@";
+    let rseplen: i64 = 5;
+    let mut pos: i64 = 0;
+    let mut cur: i64 = 0;
+    let mut out = String::new();
+    let mut done = false;
+    while pos < tlen && !done {
+        let next = find_substr(table.as_str(), rsep, pos);
+        let mut end = tlen;
+        if next >= 0 { end = next; }
+        if end > pos {
+            if cur == idx {
+                let sub = table.slice(pos, end);
+                out.push_str(sub.as_str());
+                sub.free();
+                done = true;
+            }
+            cur = cur + 1;
+        }
+        if next < 0 { pos = tlen; } else { pos = next + rseplen; }
+    }
+    table.free();
+    out
+}
+
+fn run_recipe(
+    vars: str,
+    aliases: str,
+    recipes: str,
+    set_quiet: bool,
+    set_pos_args: bool,
+    set_export: bool,
+    target_raw: str,
+    args_table: str,
+    dry_run: bool,
+    quiet_flag: bool
+) -> i32 {
+    let mut rname = String::from(target_raw);
+    if kv_has(aliases, rname.as_str()) {
+        let resolved = kv_lookup(aliases, rname.as_str());
+        rname.free();
+        rname = resolved;
+    }
+
+    let mut rc: i32 = 0;
+    let rec = find_recipe_record(recipes, rname.as_str());
+    if rec.len() == 0 {
+        eprintln("error: Justfile does not contain recipe `", rname.as_str(), "`");
+        rc = 1;
+    } else {
+        let params_spec = table_get_field(rec.as_str(), 1);
+        let deps_spec = table_get_field(rec.as_str(), 2);
+        let body_raw = table_get_field(rec.as_str(), 3);
+        let pos_flag = table_get_field(rec.as_str(), 5);
+        let is_pos_args = set_pos_args || pos_flag.eq("1");
+        pos_flag.free();
+
+        let ptoks = split_tokens(params_spec.as_str());
+        let np = count_records(ptoks.as_str());
+        let na = count_records(args_table);
+        let mut bound_params = String::new();
+        let mut param_err = false;
+
+        for i in 0..np {
+            if !param_err {
+                let pspec = get_record_at(ptoks.as_str(), i);
+                let eq = find_char(pspec.as_str(), "=");
+                let mut pname = String::new();
+                let mut has_def = false;
+                let mut def_expr = String::new();
+                if eq > 0 {
+                    let lhs = pspec.slice(0, eq);
+                    let rhs = pspec.slice(eq + 1, pspec.len());
+                    pname.push_str(lhs.as_str());
+                    def_expr.push_str(rhs.as_str());
+                    has_def = true;
+                    rhs.free();
+                    lhs.free();
                 } else {
-                    println("+", trimmed.as_str());
-                    rc = exec_status(trimmed.as_str());
+                    pname.push_str(pspec.as_str());
+                }
+
+                let mut is_env_param = false;
+                if pname.starts_with("$") {
+                    is_env_param = true;
+                    let stripped = pname.slice(1, pname.len());
+                    pname.free();
+                    pname = stripped;
+                }
+
+                let mut pval = String::new();
+                if i < na {
+                    let a = get_record_at(args_table, i);
+                    pval.push_str(a.as_str());
+                    a.free();
+                } else if has_def {
+                    let dv = eval_expr(def_expr.as_str(), vars, bound_params.as_str());
+                    pval.push_str(dv.as_str());
+                    dv.free();
+                } else {
+                    eprintln("error: Recipe `", rname.as_str(), "` missing required argument `", pname.as_str(), "`");
+                    param_err = true;
+                }
+
+                if !param_err {
+                    let next_bp = kv_set(bound_params.as_str(), pname.as_str(), pval.as_str());
+                    bound_params.free();
+                    bound_params = next_bp;
+                    if is_env_param || set_export {
+                        setenv(pname.as_str(), pval.as_str(), 1);
+                    }
+                }
+
+                pval.free();
+                def_expr.free();
+                pname.free();
+                pspec.free();
+            }
+        }
+        ptoks.free();
+
+        if param_err {
+            rc = 1;
+        } else {
+            let dtoks = split_tokens(deps_spec.as_str());
+            let nd = count_records(dtoks.as_str());
+            for i in 0..nd {
+                if rc == 0 {
+                    let d = get_record_at(dtoks.as_str(), i);
+                    let dlen = d.len();
+                    if d.starts_with("(") && ends_with(d.as_str(), ")") && dlen >= 2 {
+                        let inner = d.slice(1, dlen - 1);
+                        let sub_toks = split_tokens(inner.as_str());
+                        let nst = count_records(sub_toks.as_str());
+                        if nst > 0 {
+                            let dep_name = get_record_at(sub_toks.as_str(), 0);
+                            let mut dep_args = String::new();
+                            for j in 1..nst {
+                                let aexpr = get_record_at(sub_toks.as_str(), j);
+                                let aval = eval_expr(aexpr.as_str(), vars, bound_params.as_str());
+                                dep_args.push_str(aval.as_str());
+                                dep_args.push_str("@@R@@");
+                                aval.free();
+                                aexpr.free();
+                            }
+                            rc = run_recipe(vars, aliases, recipes, set_quiet, set_pos_args, set_export, dep_name.as_str(), dep_args.as_str(), dry_run, quiet_flag);
+                            dep_args.free();
+                            dep_name.free();
+                        }
+                        sub_toks.free();
+                        inner.free();
+                    } else {
+                        let empty_args = String::new();
+                        rc = run_recipe(vars, aliases, recipes, set_quiet, set_pos_args, set_export, d.as_str(), empty_args.as_str(), dry_run, quiet_flag);
+                        empty_args.free();
+                    }
+                    d.free();
                 }
             }
-            trimmed.free();
+            dtoks.free();
+
+            if rc == 0 {
+                let dedented = dedent_body(body_raw.as_str());
+                if is_shebang_body(dedented.as_str()) {
+                    let script = interpolate_text(dedented.as_str(), vars, bound_params.as_str());
+                    if dry_run {
+                        print(script.as_str());
+                    } else {
+                        let pid_s = int_to_string(getpid());
+                        let mut tmp = String::from("/tmp/.fust-just-");
+                        tmp.push_str(pid_s.as_str());
+                        tmp.push_str(".sh");
+                        pid_s.free();
+                        if !fs_write(tmp.as_str(), script.as_str()) {
+                            eprintln("fust-just: failed to write temp script");
+                            rc = 1;
+                        } else {
+                            chmod(tmp.as_str(), 448);
+                            let mut cmd = shell_quote(tmp.as_str());
+                            if is_pos_args {
+                                for k in 0..na {
+                                    let a = get_record_at(args_table, k);
+                                    let qa = shell_quote(a.as_str());
+                                    cmd.push_str(" ");
+                                    cmd.push_str(qa.as_str());
+                                    qa.free();
+                                    a.free();
+                                }
+                            }
+                            rc = exec_status(cmd.as_str());
+                            cmd.free();
+                            unlink(tmp.as_str());
+                        }
+                        tmp.free();
+                    }
+                    script.free();
+                } else {
+                    let dlen = dedented.len();
+                    let mut pos: i64 = 0;
+                    while pos < dlen && rc == 0 {
+                        let rest = dedented.slice(pos, dlen);
+                        let nl = find_char(rest.as_str(), "\n");
+                        let mut le = dlen;
+                        if nl >= 0 { le = pos + nl; }
+                        rest.free();
+                        let line = dedented.slice(pos, le);
+                        let trimmed = trim_ws(line.as_str());
+                        if trimmed.len() > 0 && !trimmed.starts_with("#") {
+                            let interp = interpolate_text(trimmed.as_str(), vars, bound_params.as_str());
+                            let mut cmd_str = String::from(interp.as_str());
+                            let mut is_q = quiet_flag || set_quiet;
+                            let mut ignore_err = false;
+                            let mut stripping = true;
+                            while stripping && cmd_str.len() > 0 {
+                                if cmd_str.starts_with("@") {
+                                    is_q = true;
+                                    let s2 = cmd_str.slice(1, cmd_str.len());
+                                    cmd_str.free();
+                                    cmd_str = s2;
+                                } else if cmd_str.starts_with("-") {
+                                    ignore_err = true;
+                                    let s2 = cmd_str.slice(1, cmd_str.len());
+                                    cmd_str.free();
+                                    cmd_str = s2;
+                                } else {
+                                    stripping = false;
+                                }
+                            }
+                            if !is_q {
+                                eprintln(cmd_str.as_str());
+                            }
+                            if !dry_run {
+                                let line_rc = exec_status(cmd_str.as_str());
+                                if line_rc != 0 && !ignore_err {
+                                    rc = line_rc;
+                                }
+                            }
+                            cmd_str.free();
+                            interp.free();
+                        }
+                        trimmed.free();
+                        line.free();
+                        pos = le + 1;
+                    }
+                }
+                dedented.free();
+            }
         }
-        line.free();
-        pos = line_end + 1;
+
+        bound_params.free();
+        body_raw.free();
+        deps_spec.free();
+        params_spec.free();
     }
-    block.free();
+    rec.free();
+    rname.free();
     rc
 }
 
+// ============================================================================
+// Main & CLI Dispatch
+// ============================================================================
+
+fn load_default_into(
+    custom_file: str,
+    inout vars: String,
+    inout aliases: String,
+    inout recipes: String,
+    inout visited: String,
+    inout errors: i64
+) {
+    let cf = String::from(custom_file);
+    let has_cf = cf.len() > 0;
+    cf.free();
+
+    if has_cf {
+        parse_just_file(custom_file, vars, aliases, recipes, visited, errors);
+    } else if access("Justfile", 4) == 0 {
+        parse_just_file("Justfile", vars, aliases, recipes, visited, errors);
+    } else if access("justfile", 4) == 0 {
+        parse_just_file("justfile", vars, aliases, recipes, visited, errors);
+    } else {
+        let env_dir = env_get("FUST_JUST_DIR");
+        let mut just_dir = String::from("/usr/share/ublue-os/just");
+        if env_dir.len() > 0 {
+            just_dir.free();
+            just_dir = env_dir.slice(0, env_dir.len());
+        }
+        env_dir.free();
+
+        if access(just_dir.as_str(), 4) == 0 {
+            let entries = fs_list_dir(just_dir.as_str());
+            let elen = entries.len();
+            let mut pos: i64 = 0;
+            while pos < elen {
+                let rest = entries.slice(pos, elen);
+                let nl = find_char(rest.as_str(), "\n");
+                let mut le = elen;
+                if nl >= 0 { le = pos + nl; }
+                rest.free();
+                let fname = entries.slice(pos, le);
+                if ends_with(fname.as_str(), ".just") {
+                    let mut full = String::from(just_dir.as_str());
+                    full.push_str("/");
+                    full.push_str(fname.as_str());
+                    parse_just_file(full.as_str(), vars, aliases, recipes, visited, errors);
+                    full.free();
+                }
+                fname.free();
+                pos = le + 1;
+            }
+            entries.free();
+        }
+        just_dir.free();
+    }
+}
+
 fn print_help() {
-    println("fust-just (Fust .just recipe inspector and runner)");
-    println("Usage:");
-    println("  fust-just --list            List available recipes in Justfile or /usr/share/ublue-os/just/*.just");
-    println("  fust-just --show <recipe>   Show recipe header and commands");
-    println("  fust-just <recipe>          Run recipe commands via exec_status");
-    println("  fust-just --help            Show this help message");
+    println("fust-just (Fust Justfile runner — Bazzite subset)");
+    println("Usage: fust-just [OPTIONS] [RECIPE] [ARGUMENTS]...");
+    println("");
+    println("Options:");
+    println("  -f, --justfile <FILE>           Use <FILE> as justfile");
+    println("  -d, --working-directory <DIR>   Use <DIR> as working directory");
+    println("  -l, --list                      List available recipes");
+    println("      --summary                   List names of available recipes");
+    println("  -s, --show <RECIPE>             Show information about <RECIPE>");
+    println("      --dump                      Dump parsed recipes");
+    println("      --check                     Parse and validate justfile(s)");
+    println("  -n, --dry-run                   Print commands without running them");
+    println("  -q, --quiet                     Suppress command echoing");
+    println("  -V, --version                   Print version information");
+    println("  -h, --help                      Print help information");
 }
 
 fn main() {
     let nargs = arg_count();
+    let mut custom_file = String::new();
+    let mut work_dir = String::new();
+    let mut mode = String::from("run");
+    let mut show_target = String::new();
+    let mut recipe_name = String::new();
+    let mut recipe_args = String::new();
+    let mut dry_run = false;
+    let mut quiet_flag = false;
+    let mut parse_flags = true;
+
+    let mut i: i32 = 1;
+    while i < nargs {
+        let a = arg_get(i);
+        if parse_flags && (a.eq("-h") || a.eq("--help")) {
+            print_help();
+            a.free();
+            exit(0);
+        } else if parse_flags && (a.eq("-V") || a.eq("--version")) {
+            println("just 1.36.0 (fust-just)");
+            a.free();
+            exit(0);
+        } else if parse_flags && (a.eq("-l") || a.eq("--list")) {
+            mode.free();
+            mode = String::from("list");
+        } else if parse_flags && a.eq("--summary") {
+            mode.free();
+            mode = String::from("summary");
+        } else if parse_flags && a.eq("--dump") {
+            mode.free();
+            mode = String::from("dump");
+        } else if parse_flags && a.eq("--check") {
+            mode.free();
+            mode = String::from("check");
+        } else if parse_flags && (a.eq("-n") || a.eq("--dry-run")) {
+            dry_run = true;
+        } else if parse_flags && (a.eq("-q") || a.eq("--quiet")) {
+            quiet_flag = true;
+        } else if parse_flags && (a.eq("-f") || a.eq("--justfile")) {
+            if i + 1 >= nargs {
+                eprintln("error: --justfile requires a path");
+                a.free();
+                exit(1);
+            }
+            i = i + 1;
+            let p = arg_get(i);
+            custom_file.free();
+            custom_file = p.slice(0, p.len());
+            p.free();
+        } else if parse_flags && (a.eq("-d") || a.eq("--working-directory")) {
+            if i + 1 >= nargs {
+                eprintln("error: --working-directory requires a path");
+                a.free();
+                exit(1);
+            }
+            i = i + 1;
+            let d = arg_get(i);
+            work_dir.free();
+            work_dir = d.slice(0, d.len());
+            d.free();
+        } else if parse_flags && (a.eq("-s") || a.eq("--show")) {
+            if i + 1 >= nargs {
+                eprintln("error: --show requires a recipe name");
+                a.free();
+                exit(1);
+            }
+            i = i + 1;
+            let t = arg_get(i);
+            mode.free();
+            mode = String::from("show");
+            show_target.free();
+            show_target = t.slice(0, t.len());
+            t.free();
+        } else if parse_flags && a.eq("--") {
+            parse_flags = false;
+        } else if parse_flags && a.starts_with("-") {
+            eprintln("error: unknown option:", a.as_str());
+            a.free();
+            exit(1);
+        } else {
+            parse_flags = false;
+            if recipe_name.len() == 0 {
+                recipe_name.push_str(a.as_str());
+            } else {
+                recipe_args.push_str(a.as_str());
+                recipe_args.push_str("@@R@@");
+            }
+        }
+        a.free();
+        i = i + 1;
+    }
+
+    if work_dir.len() > 0 {
+        if chdir(work_dir.as_str()) != 0 {
+            eprintln("error: failed to change directory to:", work_dir.as_str());
+            exit(1);
+        }
+    }
+
+    let mut st_vars = String::new();
+    let mut st_aliases = String::new();
+    let mut st_recipes = String::new();
+    let mut st_visited = String::new();
+    let mut st_errors: i64 = 0;
+
+    load_default_into(custom_file.as_str(), st_vars, st_aliases, st_recipes, st_visited, st_errors);
+    st_visited.free();
+
+    let st_quiet = kv_has(st_vars.as_str(), "__SET_QUIET__");
+    let st_pos_args = kv_has(st_vars.as_str(), "__SET_POS__");
+    let st_export = kv_has(st_vars.as_str(), "__SET_EXPORT__");
+
     let mut rc: i32 = 0;
 
-    if nargs < 2 {
-        let recipes = collect_all_recipes();
-        if recipes.len() == 0 {
-            println("No recipes found in ./Justfile or /usr/share/ublue-os/just/*.just");
-        } else {
-            print(recipes.as_str());
+    if st_errors > 0 {
+        rc = 1;
+    } else if mode.eq("check") {
+        rc = 0;
+    } else if mode.eq("list") {
+        list_recipes(st_recipes.as_str(), false);
+    } else if mode.eq("summary") {
+        list_recipes(st_recipes.as_str(), true);
+    } else if mode.eq("dump") {
+        let tlen = st_recipes.len();
+        let rsep = "@@R@@";
+        let rseplen: i64 = 5;
+        let mut pos: i64 = 0;
+        while pos < tlen {
+            let next = find_substr(st_recipes.as_str(), rsep, pos);
+            let mut end = tlen;
+            if next >= 0 { end = next; }
+            if end > pos {
+                let rec = st_recipes.slice(pos, end);
+                let blk = table_get_field(rec.as_str(), 7);
+                print(blk.as_str());
+                blk.free();
+                rec.free();
+            }
+            if next < 0 { pos = tlen; } else { pos = next + rseplen; }
         }
-        recipes.free();
-        exit(0);
+    } else if mode.eq("show") {
+        let mut t = String::from(show_target.as_str());
+        if kv_has(st_aliases.as_str(), t.as_str()) {
+            let resolved = kv_lookup(st_aliases.as_str(), t.as_str());
+            t.free();
+            t = resolved;
+        }
+        let rec = find_recipe_record(st_recipes.as_str(), t.as_str());
+        if rec.len() == 0 {
+            eprintln("error: Justfile does not contain recipe `", t.as_str(), "`");
+            rc = 1;
+        } else {
+            let blk = table_get_field(rec.as_str(), 7);
+            print(blk.as_str());
+            blk.free();
+        }
+        rec.free();
+        t.free();
+    } else {
+        if recipe_name.len() > 0 {
+            rc = run_recipe(
+                st_vars.as_str(), st_aliases.as_str(), st_recipes.as_str(),
+                st_quiet, st_pos_args, st_export,
+                recipe_name.as_str(), recipe_args.as_str(), dry_run, quiet_flag
+            );
+        } else {
+            let def = first_public_recipe_name(st_recipes.as_str());
+            if def.len() > 0 && (custom_file.len() > 0 || access("Justfile", 4) == 0 || access("justfile", 4) == 0) {
+                let empty_a = String::new();
+                rc = run_recipe(
+                    st_vars.as_str(), st_aliases.as_str(), st_recipes.as_str(),
+                    st_quiet, st_pos_args, st_export,
+                    def.as_str(), empty_a.as_str(), dry_run, quiet_flag
+                );
+                empty_a.free();
+            } else {
+                list_recipes(st_recipes.as_str(), false);
+            }
+            def.free();
+        }
     }
 
-    let a1 = arg_get(1);
-    if a1.eq("--help") || a1.eq("-h") {
-        print_help();
-    } else if a1.eq("--list") || a1.eq("-l") {
-        let recipes = collect_all_recipes();
-        if recipes.len() == 0 {
-            println("No recipes found in ./Justfile or /usr/share/ublue-os/just/*.just");
-        } else {
-            print(recipes.as_str());
-        }
-        recipes.free();
-    } else if a1.eq("--show") || a1.eq("-s") {
-        if nargs < 3 {
-            eprintln("Usage: fust-just --show <recipe>");
-            rc = 1;
-        } else {
-            let target = arg_get(2);
-            let block = find_recipe_block(target.as_str());
-            if block.len() == 0 {
-                eprintln("fust-just: recipe not found:", target.as_str());
-                rc = 1;
-            } else {
-                print(block.as_str());
-            }
-            block.free();
-            target.free();
-        }
-    } else {
-        let block = find_recipe_block(a1.as_str());
-        if block.len() == 0 {
-            eprintln("fust-just: recipe not found:", a1.as_str());
-            rc = 1;
-        } else {
-            rc = exec_recipe_block(block.as_str());
-        }
-        block.free();
-    }
-    a1.free();
+    st_recipes.free();
+    st_aliases.free();
+    st_vars.free();
+
+    recipe_args.free();
+    recipe_name.free();
+    show_target.free();
+    mode.free();
+    work_dir.free();
+    custom_file.free();
     exit(rc);
 }

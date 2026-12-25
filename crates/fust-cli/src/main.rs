@@ -9,6 +9,10 @@ use fust_diagnostics::Diagnostic;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V" || args[1] == "version") {
+        println!("fust {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.len() >= 2 && args[1] == "lsp" {
         lsp::run_lsp();
         return;
