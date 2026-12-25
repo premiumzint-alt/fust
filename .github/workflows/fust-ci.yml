@@ -34,7 +34,7 @@ jobs:
       - name: Run fust-tools tests
         run: |
           if [ -f fust-os/tests/fust-tools.sh ]; then
-            bash fust-os/tests/fust-tools.sh
+            bash fust-os/tests/fust-tools.sh fust-os/fust-bin
           else
             echo "fust-os/tests/fust-tools.sh not present, skipping"
           fi
