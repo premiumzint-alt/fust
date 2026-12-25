@@ -77,7 +77,6 @@ dnf5 -y install \
     libxcrypt-compat \
     vulkan-tools \
     vulkan-low-latency-layer \
-    game-devices-udev \
     openrgb-udev-rules \
     xwiimote-ng \
     fastfetch \
@@ -117,6 +116,15 @@ dnf5 -y install \
     ddcutil \
     libddcutil \
     toolbox
+
+# -- Install game-devices-udev --
+# ublue-os-udev-rules in the F44 base image ships an older copy of
+# 71-uinput-dev-early-creation.rules; replace that single overlapping file
+# while preserving all other udev rules from both packages.
+echo "==> Installing game-devices-udev..."
+dnf5 download --destdir=/tmp/game-devices-udev game-devices-udev
+rpm -Uvh --replacefiles /tmp/game-devices-udev/game-devices-udev-*.rpm
+rm -rf /tmp/game-devices-udev
 
 # -- Replace switcheroo-control with cardwire --
 # Swap in cardwire (and its GUI) from the Terra repository.
