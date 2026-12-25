@@ -83,7 +83,7 @@ echo "==> Installing common akmods..."
 echo "==> Installing extra akmods..."
 /ctx/tools/install-kmods \
     /tmp/rpms/{extra,kmods-extra}/*gcadapter*.rpm \
-    /tmp/rpms/{extra,kmods-extra}/*evdi*.rpm \
+    /tmp/rpms/kmods-extra/*evdi*.rpm \
     /tmp/rpms/{extra,kmods-extra}/*kvmfr*.rpm \
     /tmp/rpms/{extra,kmods-extra}/*new-lg4ff*.rpm \
     /tmp/rpms/{extra,kmods-extra}/*hid-tmff2*.rpm \
