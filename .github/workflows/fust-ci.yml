@@ -61,12 +61,29 @@ jobs:
           name: fust-bin
           path: fust-os/fust-bin
       - run: chmod +x fust-os/fust-bin/* && ls -l fust-os/fust-bin
-      - name: Build image (rootful podman)
+      - name: Stage non-free firmware submodule
+        run: |
+          rm -rf fust-os/firmware
+          git clone --depth 1 https://github.com/ublue-os/bazzite-firmware-nonfree.git fust-os/firmware
+      - name: Verify Containerfile context sources
         working-directory: fust-os
         run: |
+          for dir in build_files system_files firmware steam_bootstrap fust-bin; do
+            test -d "$dir" || { echo "Missing Containerfile context dir: $dir" >&2; exit 1; }
+          done
+      - name: Build image (rootful podman)
+        working-directory: fust-os
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
           command -v podman >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends podman)
-          sudo podman build -f Containerfile -t "$IMAGE_TAG" \
+          sudo --preserve-env=GITHUB_TOKEN podman build -f Containerfile -t "$IMAGE_TAG" \
+            --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN \
+            --build-arg KERNEL_FLAVOR=ogc \
             --build-arg BUILD_DECK=FALSE --build-arg BUILD_NVIDIA=FALSE --build-arg BUILD_DX=FALSE \
+            --build-arg SHA_HEAD_SHORT="${GITHUB_SHA::7}" \
+            --build-arg VERSION_TAG="44.ci" \
+            --build-arg VERSION_PRETTY="Fust OS CI" \
             .
       - name: bootc container lint
         run: sudo podman run --rm "$IMAGE_TAG" bootc container lint
