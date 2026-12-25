@@ -113,7 +113,7 @@ dnf5 -y install \
     sbsigntools \
     xdg-native-messaging-proxy \
     cicpoffs \
-    openssl3-libs \
+    openssl-libs \
     ddcutil \
     libddcutil \
     toolbox
