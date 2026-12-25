@@ -48,7 +48,7 @@ desktop-file-edit --set-key=Hidden --set-value=true \
     /usr/share/applications/btop.desktop
 desktop-file-edit --set-key=Hidden --set-value=true \
     /usr/share/applications/yad-icon-browser.desktop
-rm /usr/share/applications/com.microsoft.edit.desktop
+rm -f /usr/share/applications/com.microsoft.edit.desktop
 
 # -- Configure Bluetooth input --
 echo "==> Configuring Bluetooth input..."
