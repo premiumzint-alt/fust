@@ -30,7 +30,7 @@ done
 echo "==> Installing ${#INSTALL_RPMS[@]} RPM(s)..."
 
 if [[ ${#INSTALL_RPMS[@]} -gt 0 ]]; then
-    dnf -y install "${INSTALL_RPMS[@]}"
+    dnf -y install --setopt=fedora-multimedia.exclude=libevdi "${INSTALL_RPMS[@]}"
 else
     echo "WARNING: No kmod RPMs found"
 fi
