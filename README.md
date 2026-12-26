@@ -2,6 +2,10 @@
 
 **Fust** is a fast, memory-safe, Rust-inspired systems programming language designed for **minimal binary footprint (~16 KB)**, **fast compilation**, **memory & thread safety**, and **predictable high performance** via both a **C23 (`restrict` + `musttail`)** backend and a **Direct LLVM 18 IR (`--llvm`)** backend.
 
+> **Note:** This repository now contains only the **Fust programming language compiler**.
+> The previous Fedora/Bazzite-based `fust-os/` directory has been removed from `main` and archived at tag [`archive/fedora-fust-os`](https://github.com/premiumzint-alt/fust/tree/archive/fedora-fust-os).
+> The new Debian-based OS project lives in [`premiumzint-alt/fustos`](https://github.com/premiumzint-alt/fustos).
+
 ---
 
 ## Key Features
